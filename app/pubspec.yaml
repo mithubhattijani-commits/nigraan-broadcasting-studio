@@ -1,0 +1,27 @@
+name: nigraan_broadcasting_studio
+description: Nigraan TV Professional Cloud Broadcasting Studio
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker: ^8.1.7
+  video_player: ^2.9.2
+  path: ^1.9.0
+  http: ^1.2.2
+  shared_preferences: ^2.3.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+  # Test-only: fake video platform for engine tests.
+  video_player_platform_interface: ^6.9.0
+
+flutter:
+  uses-material-design: true
