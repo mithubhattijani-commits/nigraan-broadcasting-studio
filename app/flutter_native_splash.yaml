@@ -1,0 +1,20 @@
+# Native splash screen — user's own portrait poster (assets/splash.jpg).
+# Shows instantly on app-icon tap while the Flutter engine loads.
+# Android only; background matches the app dark theme (0xFF090D16).
+# NOTE: the android_12 section is REQUIRED, not optional — without it,
+# flutter_native_splash removes windowSplashScreenBackground /
+# windowSplashScreenAnimatedIcon from values-v31/styles.xml, and Android 12+
+# phones (nearly all current devices) would show only the default launcher
+# icon instead of the poster. The Android 12 API shows the image centered
+# (scaled to the icon area) on the background color; pre-12 devices show it
+# fullscreen via launch_background.xml.
+flutter_native_splash:
+  image: assets/splash.jpg
+  color: "#090D16"
+  android: true
+  ios: false
+  fullscreen: true
+  android_12:
+    image: assets/splash.jpg
+    color: "#090D16"
+    icon_background_color: "#090D16"

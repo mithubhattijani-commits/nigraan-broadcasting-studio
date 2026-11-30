@@ -28,6 +28,8 @@ dev_dependencies:
   flutter_lints: ^4.0.0
   # Test-only: fake video platform for engine tests.
   video_player_platform_interface: ^6.9.0
+  # Native splash screen (user's portrait poster on app launch).
+  flutter_native_splash: ^2.4.6
 
 flutter:
   uses-material-design: true
