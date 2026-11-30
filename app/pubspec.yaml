@@ -15,6 +15,12 @@ dependencies:
   path: ^1.9.0
   http: ^1.2.2
   shared_preferences: ^2.3.2
+  # In-app updater (Jaani Studio pattern): installed versionCode
+  # comparison for the manifest check. ^9.0.1 (not Jaani's ^10.2.2):
+  # package_info_plus 10.x needs win32 ^6, which conflicts with this
+  # app's file_picker ^8.1.7 (win32 ^5). The service only uses
+  # PackageInfo.fromPlatform() + buildNumber, identical in 9.x.
+  package_info_plus: ^9.0.1
 
 dev_dependencies:
   flutter_test:

@@ -152,7 +152,7 @@ class _MainNavigationState extends State<MainNavigation> {
       bottomNavigationBar: NavigationBar(
         backgroundColor: const Color(0xFF111827),
         selectedIndex: selectedIndex,
-        indicatorColor: redColor.withOpacity(0.18),
+        indicatorColor: redColor.withValues(alpha: 0.18),
         onDestinationSelected: (index) {
           setState(() => selectedIndex = index);
         },
@@ -208,7 +208,7 @@ class ScreenHeader extends StatelessWidget {
           height: 48,
           width: 48,
           decoration: BoxDecoration(
-            color: redColor.withOpacity(0.15),
+            color: redColor.withValues(alpha: 0.15),
             borderRadius: BorderRadius.circular(14),
           ),
           child: const Icon(
@@ -291,7 +291,7 @@ class StudioCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: cardColor,
         borderRadius: BorderRadius.circular(17),
-        border: Border.all(color: Colors.white.withOpacity(0.06)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
       ),
       child: child,
     );
@@ -374,13 +374,13 @@ class DashboardScreen extends StatelessWidget {
           const SizedBox(height: 24),
 
           // Cloud status
-          StudioCard(
+          const StudioCard(
             child: Row(
               children: [
-                const Icon(Icons.cloud_outlined,
+                Icon(Icons.cloud_outlined,
                     color: greenColor, size: 30),
-                const SizedBox(width: 12),
-                const Expanded(
+                SizedBox(width: 12),
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -394,7 +394,7 @@ class DashboardScreen extends StatelessWidget {
                     ],
                   ),
                 ),
-                const Icon(Icons.circle, color: Colors.orange, size: 10),
+                Icon(Icons.circle, color: Colors.orange, size: 10),
               ],
             ),
           ),
@@ -418,7 +418,7 @@ class DashboardScreen extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 9, vertical: 4),
                       decoration: BoxDecoration(
-                        color: redColor.withOpacity(0.15),
+                        color: redColor.withValues(alpha: 0.15),
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: const Text(
