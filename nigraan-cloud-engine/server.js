@@ -136,6 +136,34 @@ let errorLog = '';
 let connectTimer = null;
 let shuttingDown = false;
 
+// Honest-live tracking. A `frame=` progress line only proves the
+// encoder is running — with the tee FIFO, FFmpeg keeps encoding (and
+// keeps printing frame= lines) while every destination is unreachable,
+// because the frames pile up in the FIFOs. So 'live' requires the
+// frame NUMBER to keep ADVANCING, and a stall is detected:
+//   LIVE_MIN_FRAMES — 'live' only after this many frames have been
+//     encoded. Measured: with both destinations unreachable, the
+//     encoder stalls at 25 frames (~1s of video) when the tee FIFOs
+//     fill — so 100 frames (4s of video, 4x margin) can only be
+//     reached by a stream that is actually flowing. A TIME-based
+//     gate does NOT work: encoding speed varies with CPU load, so
+//     "5s of advance" can pass while only ~25 frames were encoded.
+//   STALL_MS — if no new frame is encoded for this long while a
+//     broadcast is running, the stream has stalled (FIFOs full,
+//     destinations unreachable) and the status becomes 'error'.
+//     30s, not 15s: when ONE destination dies, the tee's blocked
+//     FIFO throttles the encoder to ~1 frame per 13s (measured) —
+//     a 15s threshold would false-positive on a stream that is
+//     still delivering to the other destination.
+const LIVE_MIN_FRAMES = 100;
+const STALL_MS = 30000;
+let lastFrameNumber = 0;
+let lastFrameAdvanceAt = null;
+let stallTimer = null;
+// Destinations whose tee FIFO reported an open failure, with the
+// (scrubbed) reason — used to explain a stall in lastError.
+const failedDestinations = new Map();
+
 function setBroadcastStatus(status) {
   broadcastStatus = status;
   // BUG FIX: startedAt must not survive a broadcast that is no longer
@@ -150,6 +178,48 @@ function clearConnectTimer() {
     clearTimeout(connectTimer);
     connectTimer = null;
   }
+}
+
+function clearStallTimer() {
+  if (stallTimer) {
+    clearInterval(stallTimer);
+    stallTimer = null;
+  }
+}
+
+// Kill a broadcast FFmpeg child: SIGTERM, then SIGKILL after 5s if it
+// survives. FFmpeg can block writing to full tee FIFOs and ignore
+// SIGTERM for a long time (proven: a 25s observation needed SIGKILL),
+// so a plain SIGTERM is not enough to stop a stalled stream.
+function killBroadcastChild(child) {
+  try { child.kill('SIGTERM'); } catch {}
+  setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 5000);
+}
+
+// Periodic stall check (runs every 5s while a broadcast is live).
+// If no new frame has been encoded for STALL_MS, the encoder is
+// blocked on full tee FIFOs — every destination is unreachable or
+// rejecting the connection — so the stream is NOT live, whatever the
+// last progress line said.
+function checkFrameStall() {
+  if (!broadcastProcess) return;
+  if (!(broadcastStatus === 'live' ||
+        broadcastStatus === 'sending' ||
+        broadcastStatus === 'starting')) return;
+  if (lastFrameNumber <= 0 || lastFrameAdvanceAt == null) return;
+  if (Date.now() - lastFrameAdvanceAt <= STALL_MS) return;
+
+  let reason = `Stream stalled — no new frames for ${STALL_MS / 1000}s`;
+  if (failedDestinations.size) {
+    const parts = [...failedDestinations.entries()]
+      .map(([name, r]) => `${name} (${r})`);
+    reason += `; destinations failed: ${parts.join(', ')}`;
+  }
+  reason += ' (destinations unreachable or stream keys rejected)';
+  lastError = scrubSecrets(reason);
+  const child = broadcastProcess;
+  setBroadcastStatus('error');
+  killBroadcastChild(child);
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +623,9 @@ app.post('/api/broadcast/start', (req, res) => {
 
   lastError = null;
   errorLog = '';
+  lastFrameNumber = 0;
+  lastFrameAdvanceAt = null;
+  failedDestinations.clear();
 
   try {
     const child = spawn(FFMPEG_PATH, args, {
@@ -573,48 +646,87 @@ app.post('/api/broadcast/start', (req, res) => {
     let stderrBuffer = '';
 
     child.stderr.on('data', chunk => {
-      stderrBuffer += chunk.toString();
+      // FFmpeg progress lines are \r-separated, not \n. Without
+      // this, a stream that produces no \n-terminated output after
+      // startup (e.g. hanging destinations, which connect then go
+      // silent) would never have its frame= lines parsed — neither
+      // the live gate nor the stall detector would ever see a frame.
+      stderrBuffer += chunk.toString().replace(/\r/g, '\n');
       const lines = stderrBuffer.split('\n');
       stderrBuffer = lines.pop();
 
       for (const line of lines) {
-        // Only a NON-ZERO frame count proves frames are flowing.
-        // FFmpeg prints a final "frame= 0" line even when the
-        // conversion fails — that must never count as 'live'.
-        if (/^\s*frame=\s*[1-9]\d*/.test(line)) {
-          if (broadcastProcess === child &&
-              (broadcastStatus === 'starting' ||
-               broadcastStatus === 'sending')) {
-            setBroadcastStatus('live');
-            clearConnectTimer();
+        // A `frame=` line only proves the encoder is running. With the
+        // tee FIFO, FFmpeg keeps printing the SAME frame number while
+        // every destination is unreachable (frames pile up in the
+        // FIFOs), so 'live' requires the frame NUMBER to keep
+        // ADVANCING — and to pass LIVE_MIN_FRAMES, which a stalled
+        // encoder never reaches (it blocks at ~25 frames when the
+        // FIFOs fill). FFmpeg prints a final "frame= 0" line even
+        // when the conversion fails — that must never count as 'live'.
+        const frameMatch = line.match(/^\s*frame=\s*(\d+)/);
+        if (frameMatch) {
+          const n = Number(frameMatch[1]);
+          if (n > lastFrameNumber) {
+            lastFrameNumber = n;
+            lastFrameAdvanceAt = Date.now();
+            if (broadcastProcess === child &&
+                (broadcastStatus === 'starting' ||
+                 broadcastStatus === 'sending') &&
+                lastFrameNumber >= LIVE_MIN_FRAMES) {
+              setBroadcastStatus('live');
+              clearConnectTimer();
+            }
           }
           continue;
+        }
+        // Tee slave failure: "[fifo @ 0x...] Error opening <url>: <reason>".
+        // The URL holds the stream key, so only the destination name
+        // and the reason (after the URL) are remembered — never the URL.
+        const fifoMatch = line.match(/\[fifo @ [^\]]+\] Error opening (.*)/);
+        if (fifoMatch) {
+          const rest = fifoMatch[1];
+          for (const [name, url] of [
+            ['facebook', FACEBOOK_RTMPS_URL],
+            ['youtube', YOUTUBE_RTMPS_URL],
+          ]) {
+            if (url && rest.startsWith(url)) {
+              failedDestinations.set(
+                name,
+                scrubSecrets(rest.slice(url.length).replace(/^:\s*/, '')),
+              );
+              break;
+            }
+          }
         }
         errorLog = (errorLog + scrubSecrets(line) + '\n').slice(-4000);
       }
     });
 
     // If FFmpeg never proves frames are flowing, fail honestly instead
-    // of reporting 'sending' forever.
+    // of reporting 'sending' forever. 60s (not 30s): a slow encoder
+    // legitimately needs up to ~30s to reach LIVE_MIN_FRAMES, and
+    // the stall detector already fails a blocked stream 30s after
+    // its last frame — this timer is only the backstop for a stream
+    // that trickles frames but never reaches 'live' (e.g. hanging
+    // destinations, where a frame still slips through every ~20s).
+    // The status is set to 'error' HERE, not when FFmpeg exits —
+    // the child can take seconds to die after SIGTERM, and the
+    // status must already say the broadcast failed.
     connectTimer = setTimeout(() => {
       if (broadcastProcess === child &&
           (broadcastStatus === 'starting' ||
            broadcastStatus === 'sending')) {
         lastError =
-          'Stream connection timed out after 30s ' +
+          'Stream connection timed out after 60s ' +
           '(destinations unreachable or stream keys rejected)';
-        try {
-          child.kill('SIGTERM');
-        } catch {}
-        // FFmpeg can block in network retries after SIGTERM — force
-        // it after 10s so the status reports 'error' promptly.
-        setTimeout(() => {
-          if (broadcastProcess === child) {
-            try { child.kill('SIGKILL'); } catch {}
-          }
-        }, 10000);
+        setBroadcastStatus('error');
+        killBroadcastChild(child);
       }
-    }, 30000);
+    }, 60000);
+    // Stall watchdog: frames must keep ADVANCING, not just be printed.
+    clearStallTimer();
+    stallTimer = setInterval(checkFrameStall, 5000);
 
     child.on('spawn', () => {
       // Spawn alone proves nothing about the destinations — the status
@@ -627,6 +739,7 @@ app.post('/api/broadcast/start', (req, res) => {
 
     child.on('error', error => {
       clearConnectTimer();
+      clearStallTimer();
       lastError = scrubSecrets(error.message);
       setBroadcastStatus('error');
 
@@ -637,6 +750,7 @@ app.post('/api/broadcast/start', (req, res) => {
 
     child.on('close', (code, signal) => {
       clearConnectTimer();
+      clearStallTimer();
 
       if (broadcastProcess !== child) return;
       broadcastProcess = null;
@@ -683,6 +797,7 @@ app.post('/api/broadcast/start', (req, res) => {
     });
   } catch (error) {
     clearConnectTimer();
+    clearStallTimer();
     broadcastProcess = null;
     lastError = scrubSecrets(error.message);
     setBroadcastStatus('error');
@@ -719,6 +834,14 @@ app.post('/api/broadcast/stop', (req, res) => {
   });
 
   child.kill('SIGTERM');
+  // FFmpeg can block writing to full tee FIFOs and ignore SIGTERM
+  // (proven: a stalled stream needed SIGKILL) — force it after 5s
+  // so a stop never hangs in 'stopping'.
+  setTimeout(() => {
+    if (broadcastProcess === child) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+  }, 5000);
 
   res.json({
     success: true,
@@ -791,6 +914,39 @@ app.use((error, req, res, next) => {
 // Graceful shutdown — SIGTERM (systemd stop / VPS reboot) and SIGINT.
 // FFmpeg is stopped cleanly first, then the HTTP server closes.
 // ---------------------------------------------------------------------------
+// Crash recovery: if a previous server process was killed (SIGKILL /
+// power loss), its FFmpeg child survives as an orphan and keeps
+// streaming while a restarted server reports 'offline'. If the
+// operator then starts a new broadcast, two FFmpeg processes would
+// stream to the same destinations. On startup, kill any FFmpeg whose
+// command line references THIS engine's playlist file, so a restart
+// can never produce duplicate streams. Only the ffmpeg binary itself
+// is matched — never node or a shell.
+(function killStaleBroadcastFfmpeg() {
+  try {
+    const { execFileSync } = require('child_process');
+    const out = execFileSync('pgrep', ['-af', FFMPEG_LIST], { encoding: 'utf8' });
+    for (const line of out.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+(.*)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const cmdline = m[2] || '';
+      if (!/(^|\/)ffmpeg(\s|$)/.test(cmdline)) continue;
+      if (!pid || pid === process.pid) continue;
+      console.log(`Removing stale broadcast FFmpeg (pid ${pid}) from a previous server process.`);
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+      // An orphan blocked on full tee FIFOs may ignore SIGTERM.
+      setTimeout(() => { try { process.kill(pid, 'SIGKILL'); } catch {} }, 3000);
+    }
+  } catch (e) {
+    // pgrep exits 1 when nothing matches — that is the normal case.
+    // ENOENT means pgrep is not installed on this system.
+    if (e && e.code !== 1 && e.code !== 'ENOENT') {
+      console.log(`Stale-broadcast sweep skipped: ${e.message}`);
+    }
+  }
+})();
+
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Nigraan Cloud Engine listening on port ${PORT}`);
 });

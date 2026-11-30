@@ -84,6 +84,11 @@ Restart=always
 RestartSec=5
 # Never restart FFmpeg in a tight loop from inside the app; systemd
 # restarts the whole backend if it crashes (see server.js notes).
+# Crash recovery: if the server was SIGKILLed, its FFmpeg child can
+# survive as an orphan and keep streaming. On startup the server
+# kills any FFmpeg referencing its own playlist file, so a systemd
+# restart can never produce duplicate streams. A restart never
+# auto-resumes a broadcast (status after reboot is always offline).
 
 [Install]
 WantedBy=multi-user.target
@@ -191,7 +196,9 @@ nigraan-cloud-engine/
 | `FFPROBE_PATH` | no | `ffprobe` | Path to the ffprobe binary (upload validation) |
 | `GRAPHICS_FONT_PATH` | yes (for broadcast) | — | Urdu-capable font, e.g. Noto Naskh Arabic |
 | `RATE_LIMIT_GENERAL_MAX` | no | `600` | Requests per 15 min per IP on `/api/*` |
+| `RATE_LIMIT_GENERAL_WINDOW_MS` | no | `900000` (15 min) | General rate-limit window in ms |
 | `RATE_LIMIT_UPLOAD_MAX` | no | `10` | Uploads per hour per IP |
+| `RATE_LIMIT_UPLOAD_WINDOW_MS` | no | `3600000` (1 hour) | Upload rate-limit window in ms |
 
 ## 7. Updating
 

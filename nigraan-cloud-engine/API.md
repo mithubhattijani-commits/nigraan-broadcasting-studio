@@ -19,6 +19,10 @@ returning FFmpeg output.
 - Uploads: 10 uploads / hour / IP on `POST /api/media/upload`.
   Exceeding it returns `429 { "success": false, "message": "Too many uploads, please try again later" }`.
 - `/health` is not rate-limited.
+- Tunable with env vars (see DEPLOY.md): `RATE_LIMIT_GENERAL_MAX` /
+  `RATE_LIMIT_GENERAL_WINDOW_MS` (defaults 600 / 15 min) and
+  `RATE_LIMIT_UPLOAD_MAX` / `RATE_LIMIT_UPLOAD_WINDOW_MS` (defaults
+  10 / 1 hour).
 
 ## Endpoints
 
@@ -196,7 +200,7 @@ Response `200`:
 | `offline` | No broadcast running. `startedAt` is `null`. |
 | `starting` | FFmpeg process created, spawn not yet confirmed. |
 | `sending` | FFmpeg spawned, frames not yet proven flowing. |
-| `live` | FFmpeg is writing frames into the tee muxer (proven by FFmpeg progress output with a non-zero frame count). This means frames are flowing — it does NOT prove Facebook or YouTube received them. Per-destination delivery must be confirmed on the platforms. This is the only state that means "on air" as far as this API can tell. |
+| `live` | FFmpeg has encoded at least 100 frames (4s of video) and frames are still advancing. This means video is actually flowing out of the encoder — it does NOT prove Facebook or YouTube received it. Per-destination delivery must be confirmed on the platforms. This is the only state that means "on air" as far as this API can tell. |
 | `error` | FFmpeg failed or exited. `lastError` holds the real reason. `startedAt` is `null`. |
 | `stopping` | Stop was requested, FFmpeg is shutting down. |
 
@@ -204,6 +208,40 @@ Response `200`:
 never stale). The status response no longer includes FFmpeg's log
 (`recentLog` was removed in Phase 6) — raw logs never leave the
 server, because they can contain publishing URLs.
+
+### How "live" is decided (and how a dead stream fails honestly)
+
+A `frame=` progress line alone does NOT prove a stream is live: with
+the tee FIFO, FFmpeg keeps encoding — and keeps printing frame= lines
+— while every destination is unreachable, because frames pile up in
+the FIFOs. Measured: with both destinations unreachable, the encoder
+stalls at **25 frames** (~1s of video) when the tee FIFOs fill. So:
+
+- `live` requires **100 frames encoded** (4x margin over the 25-frame
+  stall point) and still advancing. A stream to dead destinations
+  never reaches it — it stays `sending`, never `live`.
+- **Stall detector:** if no new frame is encoded for **30s** while a
+  broadcast is running, the status becomes `error` and FFmpeg is
+  killed. `lastError` names the failed destinations, e.g.
+  `Stream stalled — no new frames for 30s; destinations failed:
+  facebook (Connection refused), youtube (Connection refused)`.
+  The 30s window (not 15s) is deliberate: when ONE destination dies,
+  the tee's blocked FIFO throttles the encoder to ~1 frame per 13s,
+  so a shorter window would false-positive on a stream that is still
+  delivering to the other destination. FFmpeg progress lines are
+  `\r`-separated, not `\n` — the server normalises them, so a
+  stream that produces no `\n` output after startup (hanging
+  destinations) still has its frames counted and still stalls out.
+- **60s watchdog (backstop):** if the status is still `starting` /
+  `sending` 60s after the start, the broadcast fails with a timeout
+  error. A slow encoder legitimately needs up to ~30s to reach 100
+  frames, so the watchdog is 60s, not 30s.
+- **Crash recovery:** if the server process is killed (SIGKILL /
+  power loss), its FFmpeg child survives as an orphan and keeps
+  streaming. On startup the server kills any FFmpeg whose command
+  line references this engine's playlist file, so a restart can never
+  produce duplicate streams. A restart never auto-resumes a
+  broadcast — the status after a reboot is always `offline`.
 
 ### GET /api/broadcast/destinations — configured destinations
 
