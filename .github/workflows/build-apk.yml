@@ -1,0 +1,78 @@
+name: Build Broadcasting Studio APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache || true
+          df -h
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          # Pinned to the exact version validated locally (analyze 0 errors,
+          # test 1/1 pass). Do NOT float to latest stable — a newer Flutter
+          # can turn info-level deprecations into analyze failures.
+          flutter-version: "3.47.8"
+
+      - name: Restore Gradle wrapper jar (missing from repo)
+        run: |
+          curl -fsSL -o app/android/gradle/wrapper/gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v9.3.1/gradle/wrapper/gradle-wrapper.jar
+          ls -lh app/android/gradle/wrapper/
+
+      - name: Prepare Android local properties
+        run: |
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_ROOT="$(dirname "$(dirname "$FLUTTER_BIN")")"
+          printf 'flutter.sdk=%s\n' "$FLUTTER_ROOT" > app/android/local.properties
+
+      - name: Get dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: app
+        run: flutter analyze
+
+      - name: Test
+        working-directory: app
+        run: flutter test
+
+      - name: Build debug APK
+        working-directory: app
+        run: flutter build apk --debug
+
+      - name: Verify APK
+        run: |
+          set -e
+          APK=app/build/app/outputs/flutter-apk/app-debug.apk
+          ls -la "$APK"
+          md5sum "$APK"
+          unzip -t "$APK" | tail -3
+          AAPT2=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | head -1)
+          "$AAPT2" dump badging "$APK" > badging.txt
+          cat badging.txt
+          grep -F "package: name='com.nigraantv.broadcasting.nigraan_broadcasting_studio' versionCode='1' versionName='1.0.0'" badging.txt
+          # A debug APK MUST be debuggable.
+          grep -q "application-debuggable" badging.txt
+          echo "VERIFY OK: package/version/debuggable match (debug APK)"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: broadcasting-debug-apk
+          path: app/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
