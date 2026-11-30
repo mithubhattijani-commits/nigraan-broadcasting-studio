@@ -1,6 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import '../config/app_config.dart';
 import '../models/news_video.dart';
+import '../services/api_client.dart';
+import '../services/cloud_media_service.dart';
+import '../services/cloud_settings.dart';
 import '../services/media_library_service.dart';
 
 class NewsUploadScreen extends StatefulWidget {
@@ -13,6 +19,11 @@ class NewsUploadScreen extends StatefulWidget {
 
 class _NewsUploadScreenState extends State<NewsUploadScreen> {
   final MediaLibraryService service = MediaLibraryService();
+
+  // Cloud upload (Phase 8): built once the saved Settings are loaded.
+  // Null while loading; the local save never waits for it.
+  final CloudSettings _cloudSettings = CloudSettings();
+  CloudMediaService? _cloudMedia;
 
   final List<NewsVideo> selectedVideos = [];
 
@@ -30,6 +41,25 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
 
   String selectedCategory = 'Pakistan';
   bool saving = false;
+  bool _uploadingCloud = false;
+  String _cloudProgress = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _initCloud();
+  }
+
+  Future<void> _initCloud() async {
+    await _cloudSettings.load();
+    if (!mounted) return;
+    setState(() {
+      _cloudMedia = CloudMediaService(
+        ApiClient(authHeaders: _cloudSettings.authHeaders),
+        _cloudSettings,
+      );
+    });
+  }
 
   Future<void> selectVideos() async {
     final result = await FilePicker.platform.pickFiles(
@@ -63,25 +93,12 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
 
     setState(() => saving = true);
 
+    // 1. Local save first — the on-device library stays the source of
+    // truth; a cloud failure never loses the local video.
     try {
       for (final video in selectedVideos) {
         await service.addVideo(video);
       }
-
-      if (!mounted) return;
-
-      setState(() {
-        selectedVideos.clear();
-        saving = false;
-      });
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('News videos saved successfully'),
-        ),
-      );
-
-      Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
       setState(() => saving = false);
@@ -89,7 +106,68 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Save failed: $e')),
       );
+      return;
     }
+
+    // 2. Cloud upload alongside it (POST /api/media/upload). The
+    // server-generated media id is stored on the local record so the
+    // cloud playlist can reference it later.
+    var uploaded = 0;
+    var failed = 0;
+    String? firstFailure;
+    final cloud = _cloudMedia;
+    if (cloud != null && AppConfig.isConfigured) {
+      setState(() {
+        _uploadingCloud = true;
+        _cloudProgress = 'Uploading to cloud 1/${selectedVideos.length}…';
+      });
+      for (var i = 0; i < selectedVideos.length; i++) {
+        final video = selectedVideos[i];
+        if (!mounted) return;
+        setState(() {
+          _cloudProgress =
+              'Uploading to cloud ${i + 1}/${selectedVideos.length}…';
+        });
+        try {
+          final mediaId = await cloud.uploadVideo(
+            File(video.filePath),
+            title: video.title,
+          );
+          await service.updateVideo(
+            video.copyWith(cloudMediaId: mediaId),
+          );
+          uploaded++;
+        } catch (e) {
+          failed++;
+          firstFailure ??= e.toString();
+        }
+      }
+      if (mounted) {
+        setState(() => _uploadingCloud = false);
+      }
+    }
+
+    if (!mounted) return;
+
+    setState(() {
+      selectedVideos.clear();
+      saving = false;
+    });
+
+    final cloudPart = cloud == null || !AppConfig.isConfigured
+        ? 'Saved on this device only — cloud server not configured.'
+        : failed == 0
+            ? 'Cloud: $uploaded uploaded.'
+            : 'Cloud: $uploaded uploaded, $failed failed'
+                '${firstFailure != null ? ' ($firstFailure)' : '.'}';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('News videos saved successfully. $cloudPart'),
+        duration: const Duration(seconds: 5),
+      ),
+    );
+
+    Navigator.pop(context, true);
   }
 
   @override
@@ -179,8 +257,9 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
               width: double.infinity,
               height: 50,
               child: ElevatedButton.icon(
-                onPressed: saving ? null : saveVideos,
-                icon: saving
+                onPressed:
+                    (saving || _uploadingCloud) ? null : saveVideos,
+                icon: (saving || _uploadingCloud)
                     ? const SizedBox(
                         width: 18,
                         height: 18,
@@ -190,7 +269,11 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
                       )
                     : const Icon(Icons.save),
                 label: Text(
-                  saving ? 'SAVING...' : 'SAVE SELECTED NEWS',
+                  _uploadingCloud
+                      ? _cloudProgress
+                      : saving
+                          ? 'SAVING...'
+                          : 'SAVE SELECTED NEWS',
                 ),
               ),
             ),

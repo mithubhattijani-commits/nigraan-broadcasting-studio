@@ -81,8 +81,14 @@ class ApiClient {
 
     if (response.statusCode < 200 ||
         response.statusCode >= 300) {
+      // The cloud engine returns errors in `message` (see API.md);
+      // older shapes used `error`. Prefer `error`, fall back to
+      // `message`, so the dashboard shows the server's real reason
+      // (e.g. "Both Facebook and YouTube RTMPS URLs must be
+      // configured.") instead of a generic code.
       final message = decoded is Map
-          ? decoded['error']?.toString()
+          ? decoded['error']?.toString() ??
+              decoded['message']?.toString()
           : null;
 
       throw Exception(

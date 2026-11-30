@@ -5,6 +5,12 @@ class NewsVideo {
   final String description;
   final String filePath;
   final String? cloudUrl;
+
+  /// Server media id once this video has been uploaded to the cloud
+  /// (POST /api/media/upload). Null = on-device only. The cloud
+  /// playlist is built from these ids (PUT /api/playlist).
+  final String? cloudMediaId;
+
   final int fileSize;
   final DateTime createdAt;
 
@@ -15,6 +21,7 @@ class NewsVideo {
     required this.description,
     required this.filePath,
     this.cloudUrl,
+    this.cloudMediaId,
     required this.fileSize,
     required this.createdAt,
   });
@@ -24,6 +31,7 @@ class NewsVideo {
     String? category,
     String? description,
     String? cloudUrl,
+    String? cloudMediaId,
   }) {
     return NewsVideo(
       id: id,
@@ -32,6 +40,7 @@ class NewsVideo {
       description: description ?? this.description,
       filePath: filePath,
       cloudUrl: cloudUrl ?? this.cloudUrl,
+      cloudMediaId: cloudMediaId ?? this.cloudMediaId,
       fileSize: fileSize,
       createdAt: createdAt,
     );
@@ -44,6 +53,7 @@ class NewsVideo {
     'description': description,
     'filePath': filePath,
     'cloudUrl': cloudUrl,
+    'cloudMediaId': cloudMediaId,
     'fileSize': fileSize,
     'createdAt': createdAt.toIso8601String(),
   };
@@ -56,6 +66,7 @@ class NewsVideo {
       description: json['description'] ?? '',
       filePath: json['filePath'],
       cloudUrl: json['cloudUrl'],
+      cloudMediaId: json['cloudMediaId'] as String?,
       fileSize: json['fileSize'] ?? 0,
       createdAt: DateTime.parse(json['createdAt']),
     );
