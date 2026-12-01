@@ -1,0 +1,14 @@
+name = "nigraan-broadcasting-conductor"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Durable Object: single-writer conductor state (leader lease,
+# heartbeat registry, playlist cursor, breaking state, quota,
+# failover history). SQLite storage (free tier).
+[[durable_objects.bindings]]
+name = "CONDUCTOR"
+class_name = "Conductor"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Conductor"]

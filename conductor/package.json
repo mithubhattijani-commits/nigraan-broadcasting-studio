@@ -1,0 +1,1 @@
+{"description":"Nigraan Broadcasting Studio conductor — leader lease, failover and forwarding (Cloudflare Worker + Durable Object)","main":"src/index.js","name":"nigraan-broadcasting-conductor","scripts":{"deploy":"wrangler deploy","test":"node --test test/conductor.test.js"},"type":"module","version":"1.0.0"}

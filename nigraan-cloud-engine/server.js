@@ -21,6 +21,9 @@ const {
 } = require('./graphics_engine');
 const { applyYouTubePrivacy } = require('./youtube_privacy');
 const { sendAlert, alertsConfigured } = require('./alerts');
+const { checkClockSkew } = require('./clock');
+const { createR2Sync, verifyFile: r2VerifyFile } = require('./r2_sync');
+const { createHeartbeatClient } = require('./heartbeat');
 
 dotenv.config();
 
@@ -85,6 +88,15 @@ const AUTO_RESUME_MAX_ATTEMPTS = Number(
 const AUTO_RESUME_BACKOFF_MS = Number(
   process.env.AUTO_RESUME_BACKOFF_MS || 5000
 );
+// v1.0.3: engine version (from package.json) for heartbeat/status.
+const ENGINE_VERSION = require('./package.json').version;
+// v1.0.3: R2 sync interval (default 5 min) + retention default.
+const R2_SYNC_INTERVAL_MS = Number(
+  process.env.R2_SYNC_INTERVAL_MS || 5 * 60 * 1000
+);
+const RETENTION_DAYS = process.env.RETENTION_DAYS
+  ? Number(process.env.RETENTION_DAYS)
+  : null;
 
 // Rate limits (overridable via env for testing).
 const GENERAL_LIMIT_WINDOW_MS = Number(
@@ -242,6 +254,62 @@ let broadcastState = readJson(BROADCAST_STATE_FILE, {
   updatedAt: null
 });
 
+// v1.0.3 — persisted breaking state (§2.1). Shape:
+// { active, headline, mediaIds, introMediaId, repeat, startedAt,
+//   resumePosition: { mediaId, offsetSec } }
+function defaultBreakingState() {
+  return {
+    active: false,
+    headline: null,
+    mediaIds: [],
+    introMediaId: null,
+    repeat: 1,
+    startedAt: null,
+    resumePosition: { mediaId: null, offsetSec: 0 }
+  };
+}
+if (!broadcastState.breaking || typeof broadcastState.breaking !== 'object') {
+  broadcastState.breaking = defaultBreakingState();
+}
+
+// v1.0.3 — clock-skew guard (§2.2). Check runs once at startup
+// (async); while 'pending' a broadcast start is refused with 503
+// {error:'clock_check_pending'} so a broadcast can never start
+// before the clock is proven good. 'blocked' = proven skew > 2 s.
+let clockCheck = { status: 'pending', result: null };
+const clockCheckPromise = checkClockSkew()
+  .then((result) => {
+    clockCheck = { status: 'done', result };
+    if (result.blocked) {
+      console.error(
+        `[clock] REFUSING to broadcast: system clock skew ` +
+        `${result.skewSec}s vs ${result.source} (limit 2s) — fix NTP/system time`
+      );
+    } else if (!result.ok) {
+      console.error(`[clock] time source unreachable (${result.error}) — skew unknown, starting anyway`);
+    } else {
+      console.log(`[clock] skew ${result.skewSec}s vs ${result.source} — OK`);
+    }
+    return result;
+  })
+  .catch((error) => {
+    clockCheck = { status: 'done', result: { ok: false, skewSec: null, blocked: false, error: error.message } };
+    console.error(`[clock] check failed (${error.message}) — skew unknown, starting anyway`);
+    return clockCheck.result;
+  });
+function clockSkewBlocked() {
+  return clockCheck.status === 'done' && clockCheck.result && clockCheck.result.blocked;
+}
+
+// v1.0.3 — R2 sync client (optional; local-only when unconfigured).
+const r2Sync = createR2Sync();
+let lastR2Sync = { at: null, downloaded: [], skipped: [], failed: [], error: null };
+
+// v1.0.3 — conductor heartbeat client (disabled when CONDUCTOR_URL
+// or CONDUCTOR_REGISTER_SECRET is unset). Created here; started
+// after listen. getStatus is a live closure over the broadcast state.
+let heartbeatClient = null;
+
 function saveBroadcastState(patch) {
   broadcastState = {
     ...broadcastState,
@@ -271,6 +339,22 @@ let positionEpochMs = null;
 // `resumePosition: { mediaId, offsetSec } | null`.
 let interruptedPosition = null;
 let lastResumePosition = null;
+// v1.0.3: restore the frozen interruption point from disk so the
+// breaking status is honest even before any new breaking run.
+if (broadcastState.breaking && broadcastState.breaking.resumePosition &&
+    broadcastState.breaking.resumePosition.mediaId) {
+  lastResumePosition = {
+    mediaId: broadcastState.breaking.resumePosition.mediaId,
+    offsetSec: broadcastState.breaking.resumePosition.offsetSec || 0
+  };
+  interruptedPosition = lastResumePosition;
+}
+// Stale breaking: active in the file but the broadcast was
+// explicitly stopped (wasLive false) — it must NOT resume.
+if (broadcastState.breaking && broadcastState.breaking.active && !broadcastState.wasLive) {
+  broadcastState.breaking = defaultBreakingState();
+  try { writeJson(BROADCAST_STATE_FILE, broadcastState); } catch {}
+}
 
 function playlistTotalSec() {
   if (!playlist.length) return null;
@@ -482,6 +566,7 @@ let previewCache = null;
 // `status` values: 'idle' | 'playing' only.
 let breaking = {
   active: false,
+  headline: null,
   mediaIds: [],
   introMediaId: null,
   repeat: 1,
@@ -602,17 +687,41 @@ function checkFrameStall() {
 function resetBreaking() {
   breaking = {
     active: false,
+    headline: null,
     mediaIds: [],
     introMediaId: null,
     repeat: 1,
     currentRepeat: 0,
     startedAt: null
   };
+  // v1.0.3: every breaking transition is persisted (§2.1).
+  try {
+    saveBroadcastState({ breaking: persistedBreakingState() });
+  } catch {}
+}
+
+// Persisted shape of the current breaking run (in-memory breaking
+// + the frozen interruption point). headline comes from the
+// breaking graphics text at start time.
+function persistedBreakingState() {
+  const resume = lastResumePosition || interruptedPosition;
+  return {
+    active: breaking.active,
+    headline: breaking.headline || null,
+    mediaIds: [...breaking.mediaIds],
+    introMediaId: breaking.introMediaId,
+    repeat: breaking.repeat,
+    startedAt: breaking.startedAt,
+    resumePosition: resume
+      ? { mediaId: resume.mediaId || null, offsetSec: resume.offsetSec || 0 }
+      : { mediaId: null, offsetSec: 0 }
+  };
 }
 
 function publicBreaking() {
   return {
     status: breaking.active ? 'playing' : 'idle',
+    headline: breaking.headline || null,
     mediaIds: [...breaking.mediaIds],
     introMediaId: breaking.introMediaId,
     repeat: breaking.repeat,
@@ -1246,11 +1355,35 @@ app.get('/health', healthLimiter, (req, res) => {
   } else if (broadcastStatus === 'error') {
     broadcastStateValue = 'error';
   }
+  const clockInfo = clockCheck.status === 'done' && clockCheck.result
+    ? {
+        status: clockCheck.result.blocked ? 'blocked' : (clockCheck.result.ok ? 'ok' : 'unknown'),
+        skewSec: clockCheck.result.skewSec,
+        source: clockCheck.result.source || null,
+        error: clockCheck.result.error || null
+      }
+    : { status: 'pending', skewSec: null, source: null, error: null };
   res.json({
     success: true,
     service: 'Nigraan Cloud Engine',
     status: 'available',
-    broadcastState: broadcastStateValue
+    broadcastState: broadcastStateValue,
+    version: ENGINE_VERSION,
+    clockSkew: clockInfo,
+    r2: {
+      configured: r2Sync.configured,
+      bucket: r2Sync.config.bucket,
+      lastSyncAt: lastR2Sync.at
+    },
+    conductor: {
+      configured: Boolean(heartbeatClient && heartbeatClient.enabled),
+      registered: Boolean(heartbeatClient && heartbeatClient.registered),
+      serverId: heartbeatClient ? heartbeatClient.serverId : null,
+      leader: Boolean(
+        heartbeatClient && heartbeatClient.lastResult &&
+        heartbeatClient.lastResult.isLeader
+      )
+    }
   });
 });
 
@@ -1376,6 +1509,205 @@ app.delete('/api/media/:id', requireOperator, (req, res) => {
     success: true,
     message: 'Media deleted.',
     media: { id: item.id }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.0.3 — R2 status (any token), state export/import (operator-only)
+// and retention (operator-only).
+// ---------------------------------------------------------------------------
+app.get('/api/r2/status', (req, res) => {
+  res.json({
+    success: true,
+    r2: {
+      configured: r2Sync.configured,
+      bucket: r2Sync.config.bucket,
+      endpoint: r2Sync.config.endpoint,
+      synced: mediaLibrary.filter((m) => m.r2Synced).length,
+      total: mediaLibrary.length,
+      lastSync: lastR2Sync
+    }
+  });
+});
+
+// State export (§2.3): one versioned JSON document. Never includes
+// secrets (no tokens, no RTMP URLs, no R2 keys).
+app.get('/api/state/export', requireOperator, (req, res) => {
+  let graphics = {};
+  try {
+    const g = getGraphicsStatus();
+    graphics = {
+      ticker: g.ticker,
+      breaking: g.breaking,
+      reporter: g.reporter,
+      location: g.location,
+      reporterSettings: g.reporterSettings || null
+    };
+  } catch {}
+  res.json({
+    success: true,
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    media: mediaLibrary,
+    playlist: playlist,
+    broadcastState,
+    graphics
+  });
+});
+
+// State import (§2.3): validates version + shape, restores media
+// list + playlist + broadcast state + graphics (atomic-ish writes
+// with .bak, same as the existing state writes). Refused with 409
+// while a broadcast is live. Never touches secrets. NOTE: media
+// FILES are not in the export — the records are restored and the
+// files come back via the R2 sync job (or a re-upload); a record
+// whose file is missing will fail at broadcast start, honestly.
+app.post('/api/state/import', requireOperator, (req, res) => {
+  if (broadcastProcess || broadcastStarting || breaking.active) {
+    return res.status(409).json({
+      success: false,
+      message: 'Stop the broadcast before importing state'
+    });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (body.version !== 1) {
+    return res.status(400).json({
+      success: false,
+      message: 'version must be 1'
+    });
+  }
+  if (!Array.isArray(body.media) || !Array.isArray(body.playlist) ||
+      !body.broadcastState || typeof body.broadcastState !== 'object' ||
+      Array.isArray(body.broadcastState) ||
+      !body.graphics || typeof body.graphics !== 'object') {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid state document: media, playlist, broadcastState and graphics are required'
+    });
+  }
+  for (const item of body.media) {
+    if (!item || typeof item.id !== 'string' || typeof item.fileName !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid media entry: each item needs id and fileName'
+      });
+    }
+  }
+  for (const item of body.playlist) {
+    if (!item || typeof item.id !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid playlist entry: each item needs id'
+      });
+    }
+  }
+  // Graphics first (validated as a whole by updateGraphics — nothing
+  // is written on an invalid field), then the state files.
+  try {
+    const g = body.graphics;
+    const patch = {};
+    if (typeof g.ticker === 'string') patch.ticker = g.ticker;
+    if (typeof g.breaking === 'string') patch.breaking = g.breaking;
+    if (typeof g.reporter === 'string') patch.reporter = g.reporter;
+    if (typeof g.location === 'string') patch.location = g.location;
+    if (g.reporterSettings && typeof g.reporterSettings === 'object') {
+      patch.reporter = g.reporterSettings;
+    }
+    if (Object.keys(patch).length) updateGraphics(patch);
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      message: error.message
+    });
+  }
+  mediaLibrary = body.media;
+  playlist = body.playlist;
+  broadcastState = {
+    ...body.broadcastState,
+    breaking: body.broadcastState.breaking &&
+      typeof body.broadcastState.breaking === 'object'
+      ? body.broadcastState.breaking
+      : defaultBreakingState()
+  };
+  // The imported breaking run is NOT auto-started by the import
+  // itself; the next process start auto-resumes it (same rule as a
+  // crash mid-breaking, §2.1). Restore the frozen resume point for
+  // status reporting.
+  if (broadcastState.breaking.resumePosition &&
+      broadcastState.breaking.resumePosition.mediaId) {
+    lastResumePosition = {
+      mediaId: broadcastState.breaking.resumePosition.mediaId,
+      offsetSec: broadcastState.breaking.resumePosition.offsetSec || 0
+    };
+    interruptedPosition = lastResumePosition;
+  }
+  writeJson(MEDIA_FILE, mediaLibrary);
+  writeJson(PLAYLIST_FILE, playlist);
+  writeJson(BROADCAST_STATE_FILE, broadcastState);
+  res.json({
+    success: true,
+    message: 'State imported.',
+    media: mediaLibrary.length,
+    playlist: playlist.length
+  });
+});
+
+// Retention (§3.3): operator-triggered sweep deleting media older
+// than N days from R2 + local cache. Days come from the body, else
+// RETENTION_DAYS env. NEVER deletes a file in the current playlist
+// or currently playing (same 409-style guard as DELETE, reported
+// per-item in `skipped` instead of failing the whole sweep).
+app.post('/api/media/retention', requireOperator, (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const days = body.days !== undefined ? body.days : RETENTION_DAYS;
+  if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'days must be a positive number (or set RETENTION_DAYS)'
+    });
+  }
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  const playingIds = new Set();
+  if (broadcastState.currentItemId) playingIds.add(broadcastState.currentItemId);
+  if (breaking.active) {
+    for (const id of breaking.mediaIds) playingIds.add(id);
+    if (breaking.introMediaId) playingIds.add(breaking.introMediaId);
+  }
+  const playlistIds = new Set(playlist.map((item) => item.id));
+  const deleted = [];
+  const skipped = [];
+  const failed = [];
+  const keep = [];
+  const jobs = [];
+  for (const item of mediaLibrary) {
+    const uploadedAt = item.uploadedAt ? Date.parse(item.uploadedAt) : NaN;
+    if (!Number.isFinite(uploadedAt) || uploadedAt >= cutoff) { keep.push(item); continue; }
+    if (playlistIds.has(item.id) || playingIds.has(item.id)) {
+      skipped.push({ id: item.id, reason: 'in_playlist' });
+      keep.push(item);
+      continue;
+    }
+    deleted.push(item.id);
+    if (SAFE_FILE_NAME.test(item.fileName || '')) {
+      try { fs.unlinkSync(path.resolve(VIDEO_DIR, item.fileName)); } catch {}
+    }
+    if (r2Sync.configured && item.r2Key) {
+      jobs.push(r2Sync.deleteObject(item.r2Key).then((r) => {
+        if (!r.ok) failed.push({ id: item.id, error: r.error });
+      }));
+    }
+  }
+  mediaLibrary = keep;
+  writeJson(MEDIA_FILE, mediaLibrary);
+  Promise.allSettled(jobs).then(() => {
+    if (failed.length) console.error(`[retention] R2 delete failures: ${JSON.stringify(failed)}`);
+  });
+  res.json({
+    success: true,
+    message: `Retention sweep: ${deleted.length} deleted, ${skipped.length} skipped (in playlist/playing).`,
+    deleted,
+    skipped,
+    r2Failures: failed
   });
 });
 
@@ -1552,6 +1884,25 @@ app.post(
       if (meta.fps != null) item.fps = meta.fps;
       if (meta.codec != null) item.codec = meta.codec;
       if (typeof meta.hasAudio === 'boolean') item.hasAudio = meta.hasAudio;
+
+      // v1.0.3: hash the file at upload (checksum gate + R2 manifest)
+      // and push it to R2 first when configured; a failed/unconfigured
+      // R2 upload keeps the local file and records r2Synced: false
+      // (the sync job retries it later). The record is committed only
+      // after the R2 attempt, so r2Synced is never a lie.
+      try {
+        item.sha256 = r2Sync.computeSha256(req.file.path);
+      } catch {}
+      item.r2Key = r2Sync.r2KeyForMedia(item);
+      item.r2Synced = false;
+      if (r2Sync.configured) {
+        const up = await r2Sync.uploadMedia(item, req.file.path);
+        if (up.ok) {
+          item.r2Synced = true;
+        } else {
+          console.error(`[r2] upload failed for ${item.id}: ${up.error} — kept local-only, sync job will retry`);
+        }
+      }
 
       mediaLibrary.push(item);
 
@@ -1795,6 +2146,14 @@ function writeConcatList(items, filePath) {
       throw new Error(`Missing video file: ${item.title}`);
     }
 
+    // v1.0.3 checksum gate (§3.2): a file with a recorded SHA-256 is
+    // NEVER played until its checksum matches. A corrupt cache file
+    // is re-fetched by the R2 sync job, never played. Records without
+    // a hash (pre-1.0.3 uploads) are hashed lazily by the sync job.
+    if (item.sha256 && !r2VerifyFile(fullPath, { sha256: item.sha256, size: item.size })) {
+      throw new Error(`Media checksum mismatch (corrupt cache): ${item.title} — re-fetch from R2 before playing`);
+    }
+
     // Filenames are generated UUIDs, so they contain no quotes.
     return `file '${fullPath}'`;
   });
@@ -1896,6 +2255,15 @@ function seekSecondsForPosition(pos) {
 // await (§10a) and cleared on every exit path, so a concurrent start
 // or a stop during the privacy call can never orphan a child.
 async function doStartBroadcast({ privacy = 'public', resumePosition = null } = {}) {
+  // v1.0.3 clock-skew guard (§2.2): never broadcast with a proven
+  // wrong clock; also refuse while the check is still pending.
+  if (clockCheck.status !== 'done') {
+    return { ok: false, status: 503, message: 'Clock check still pending — try again in a few seconds', error: 'clock_check_pending' };
+  }
+  if (clockSkewBlocked()) {
+    const skew = clockCheck.result.skewSec;
+    return { ok: false, status: 503, message: `Refusing to broadcast: system clock skew ${skew}s exceeds 2s — fix NTP/system time`, error: 'clock_skew' };
+  }
   broadcastStarting = true;
   try {
     const seekSec = seekSecondsForPosition(resumePosition);
@@ -2039,6 +2407,77 @@ app.post('/api/broadcast/start', requireOperator, async (req, res) => {
 // loop RESUMES automatically from the top (position NOT preserved).
 // Breaking works ONLY while a broadcast is running.
 // ---------------------------------------------------------------------------
+// v1.0.3: the breaking-run core, shared by POST /api/breaking/start
+// and the auto-resume path. Callers validate ids first. Returns
+// { ok: true } or { ok: false, status, message, error }.
+// On spawn failure the playlist is brought back (same as before).
+function startBreakingRun({ mediaIds, introMediaId, repeat }) {
+  let items;
+  let ffmpegArgs;
+  try {
+    items = createBreakingPlaylist(mediaIds, introMediaId, repeat);
+    ({ args: ffmpegArgs } = buildFfmpegArgs({
+      listFile: FFMPEG_BREAKING_LIST,
+      loop: false,
+      firstVideo: firstVideoPath(items)
+    }));
+  } catch (error) {
+    return { ok: false, status: 400, message: scrubSecrets(error.message) };
+  }
+
+  // Freeze the playlist timeline at the exact interruption point
+  // (§7): captured NOW, before the playlist child is killed.
+  const interruption = currentPosition();
+  interruptedPosition = interruption;
+  lastResumePosition = interruption
+    ? {
+        mediaId: interruption.mediaId,
+        offsetSec: Math.round(interruption.offsetSec * 100) / 100
+      }
+    : null;
+  if (interruption) {
+    positionBaseSec = interruption.positionSec;
+    positionEpochMs = null;
+    persistBroadcastPosition();
+  }
+
+  const oldChild = broadcastProcess;
+  broadcastProcess = null;
+  currentChildKind = null;
+  clearConnectTimer();
+  clearStallTimer();
+  killBroadcastChild(oldChild);
+
+  let headline = null;
+  try { headline = getGraphicsStatus().breaking || null; } catch {}
+
+  breaking = {
+    active: true,
+    headline,
+    mediaIds: [...mediaIds],
+    introMediaId,
+    repeat,
+    currentRepeat: 1,
+    startedAt: new Date().toISOString()
+  };
+  // v1.0.3: persist the breaking run on start (§2.1).
+  saveBroadcastState({ breaking: persistedBreakingState() });
+
+  try {
+    spawnBroadcastChild('breaking', ffmpegArgs);
+  } catch (error) {
+    resetBreaking();
+    try {
+      resumePlaylistLoop();
+    } catch {
+      lastError = scrubSecrets(error.message);
+      setBroadcastStatus('error');
+    }
+    return { ok: false, status: 500, message: 'Unable to start breaking news', error: scrubSecrets(error.message) };
+  }
+  return { ok: true };
+}
+
 app.post('/api/breaking/start', requireOperator, (req, res) => {
   if (!broadcastProcess || broadcastStatus === 'stopping') {
     return res.status(409).json({
@@ -2117,78 +2556,11 @@ app.post('/api/breaking/start', requireOperator, (req, res) => {
     repeat = body.repeat;
   }
 
-  let items;
-  let ffmpegArgs;
-
-  try {
-    items = createBreakingPlaylist(uniqueIds, introMediaId, repeat);
-    ({ args: ffmpegArgs } = buildFfmpegArgs({
-      listFile: FFMPEG_BREAKING_LIST,
-      loop: false,
-      firstVideo: firstVideoPath(items)
-    }));
-  } catch (error) {
-    return res.status(400).json({
-      success: false,
-      message: scrubSecrets(error.message)
-    });
-  }
-
-  // Freeze the playlist timeline at the exact interruption point
-  // (§7): the resume position is captured NOW, before the playlist
-  // child is killed, and the timeline stops advancing while breaking
-  // plays. GET /api/breaking/status reports it as resumePosition.
-  const interruption = currentPosition();
-  interruptedPosition = interruption;
-  lastResumePosition = interruption
-    ? {
-        mediaId: interruption.mediaId,
-        offsetSec: Math.round(interruption.offsetSec * 100) / 100
-      }
-    : null;
-  if (interruption) {
-    positionBaseSec = interruption.positionSec;
-    positionEpochMs = null;
-    persistBroadcastPosition();
-  }
-
-  // Stop the playlist child, then spawn the breaking child. The old
-  // child's close handler is neutralised by clearing broadcastProcess
-  // first (its handlers check identity), so its exit cannot touch
-  // the new child's timers or status.
-  const oldChild = broadcastProcess;
-  broadcastProcess = null;
-  currentChildKind = null;
-  clearConnectTimer();
-  clearStallTimer();
-  killBroadcastChild(oldChild);
-
-  breaking = {
-    active: true,
-    mediaIds: uniqueIds,
-    introMediaId,
-    repeat,
-    currentRepeat: 1,
-    startedAt: new Date().toISOString()
-  };
-
-  try {
-    spawnBroadcastChild('breaking', ffmpegArgs);
-  } catch (error) {
-    // The playlist child is already gone — try to bring it back so
-    // the broadcast is not left dead by a failed breaking start.
-    resetBreaking();
-    try {
-      resumePlaylistLoop();
-    } catch {
-      lastError = scrubSecrets(error.message);
-      setBroadcastStatus('error');
-    }
-    return res.status(500).json({
-      success: false,
-      message: 'Unable to start breaking news',
-      error: scrubSecrets(error.message)
-    });
+  const result = startBreakingRun({ mediaIds: uniqueIds, introMediaId, repeat });
+  if (!result.ok) {
+    const bodyOut = { success: false, message: result.message };
+    if (result.error) bodyOut.error = result.error;
+    return res.status(result.status).json(bodyOut);
   }
 
   res.json({
@@ -2277,8 +2649,9 @@ app.post('/api/broadcast/stop', requireOperator, (req, res) => {
 
   setBroadcastStatus('stopping');
   // An explicit stop means the broadcast must NOT auto-resume on the
-  // next process start (§5).
-  saveBroadcastState({ wasLive: false });
+  // next process start (§5) — and a breaking run must not resume
+  // either (§2.1).
+  saveBroadcastState({ wasLive: false, breaking: defaultBreakingState() });
 
   child.once('close', () => {
     if (broadcastProcess === child) {
@@ -2323,7 +2696,15 @@ app.get('/api/broadcast/status', (req, res) => {
     breakingActive: breaking.active,
     destinations: publicDestinations(),
     allDestinationsLive: allDestinationsLive(),
-    alertsConfigured: alertsConfigured()
+    alertsConfigured: alertsConfigured(),
+    clockSkewBlocked: clockSkewBlocked(),
+    r2: {
+      configured: r2Sync.configured,
+      bucket: r2Sync.config.bucket,
+      synced: mediaLibrary.filter((m) => m.r2Synced).length,
+      total: mediaLibrary.length,
+      lastSyncAt: lastR2Sync.at
+    }
   });
 });
 
@@ -2516,8 +2897,141 @@ app.use((error, req, res, next) => {
   }
 })();
 
+// ---------------------------------------------------------------------------
+// v1.0.3 — R2 background sync (§3.2). Runs every R2_SYNC_INTERVAL_MS
+// (default 5 min) when R2 is configured; a no-op otherwise.
+//   1. fetch manifest.json from R2, download only missing/corrupt
+//      files (size + SHA-256 verified, never played until verified);
+//      new files get a media record so a fresh engine can play the
+//      full playlist from R2 alone.
+//   2. upload local media that is not yet synced (r2Synced: false),
+//      hashing records that lack a sha256 (lazy backfill — NOT at
+//      startup, so a big library never blocks the boot).
+//   3. push the fresh manifest + broadcast-state snapshot + graphics
+//      text files to R2.
+// Never throws; failures are logged in lastR2Sync and retried next run.
+// ---------------------------------------------------------------------------
+async function runR2Sync() {
+  if (!r2Sync.configured) return;
+  const startedAtSync = new Date().toISOString();
+  try {
+    const manifestRes = await r2Sync.fetchManifest();
+    if (!manifestRes.ok) {
+      lastR2Sync = { at: startedAtSync, downloaded: [], skipped: [], failed: [], error: manifestRes.error };
+      console.error(`[r2] manifest fetch failed: ${manifestRes.error}`);
+      return;
+    }
+    const syncRes = await r2Sync.syncFromManifest(manifestRes.manifest, {
+      videoDir: VIDEO_DIR,
+      onFile: async (entry, filePath) => {
+        const stat = fs.statSync(filePath);
+        const existing = mediaLibrary.find((m) => m.id === entry.mediaId);
+        if (existing) {
+          existing.sha256 = entry.sha256;
+          existing.size = entry.size != null ? entry.size : stat.size;
+          existing.r2Key = entry.key;
+          existing.r2Synced = true;
+          if (!existing.fileName) existing.fileName = path.basename(filePath);
+        } else {
+          mediaLibrary.push({
+            id: entry.mediaId,
+            title: entry.mediaId,
+            fileName: path.basename(filePath),
+            size: entry.size != null ? entry.size : stat.size,
+            uploadedAt: entry.updatedAt || startedAtSync,
+            sha256: entry.sha256,
+            r2Key: entry.key,
+            r2Synced: true
+          });
+        }
+      }
+    });
+    // Upload unsynced local media + hash records that lack a hash.
+    let libraryChanged = syncRes.downloaded.length > 0;
+    for (const item of mediaLibrary) {
+      const filePath = path.join(VIDEO_DIR, item.fileName || '');
+      if (!item.fileName || !fs.existsSync(filePath)) continue;
+      if (!item.sha256) {
+        try {
+          item.sha256 = r2Sync.computeSha256(filePath);
+          item.size = fs.statSync(filePath).size;
+          libraryChanged = true;
+        } catch {}
+      }
+      if (!item.r2Synced) {
+        const up = await r2Sync.uploadMedia(item, filePath);
+        if (up.ok) {
+          item.r2Synced = true;
+          item.r2Key = up.key;
+          libraryChanged = true;
+        } else {
+          console.error(`[r2] sync upload failed for ${item.id}: ${up.error}`);
+        }
+      }
+    }
+    if (libraryChanged) writeJson(MEDIA_FILE, mediaLibrary);
+    // Push the fresh manifest, the broadcast-state snapshot and the
+    // graphics text files (local operator edits are the source of
+    // truth for graphics).
+    const manifest = r2Sync.buildManifest(mediaLibrary, VIDEO_DIR);
+    const manifestPut = await r2Sync.putManifest(manifest);
+    if (!manifestPut.ok) console.error(`[r2] manifest upload failed: ${manifestPut.error}`);
+    const snapPut = await r2Sync.putBroadcastStateSnapshot(broadcastState);
+    if (!snapPut.ok) console.error(`[r2] broadcast-state snapshot failed: ${snapPut.error}`);
+    for (const name of ['ticker.txt', 'breaking.txt', 'reporter.txt', 'location.txt']) {
+      const filePath = path.join(DATA_DIR, 'graphics', name);
+      if (fs.existsSync(filePath)) {
+        const g = await r2Sync.uploadGraphics(name, filePath);
+        if (!g.ok) console.error(`[r2] graphics upload failed for ${name}: ${g.error}`);
+      }
+    }
+    lastR2Sync = {
+      at: startedAtSync,
+      downloaded: syncRes.downloaded,
+      skipped: syncRes.skipped,
+      failed: syncRes.failed,
+      error: null
+    };
+    if (syncRes.downloaded.length) {
+      console.log(`[r2] sync downloaded ${syncRes.downloaded.length} file(s) from R2`);
+    }
+  } catch (error) {
+    lastR2Sync = { at: startedAtSync, downloaded: [], skipped: [], failed: [], error: error.message };
+    console.error(`[r2] sync failed: ${error.message}`);
+  }
+}
+
+// v1.0.3 — conductor heartbeat client (started after listen).
+heartbeatClient = createHeartbeatClient({
+  getStatus: () => {
+    const pos = currentPosition();
+    return {
+      broadcastStatus,
+      currentItemId: pos ? pos.mediaId : broadcastState.currentItemId,
+      offsetSec: pos ? pos.offsetSec : broadcastState.offsetSec,
+      breakingActive: breaking.active,
+      destinations: Object.fromEntries(
+        DEST_IDS.map((id) => [id, { state: destinations[id].state, lastFrameAt: destinations[id].lastFrameAt, lastError: destinations[id].lastError }])
+      ),
+      usedBytes: mediaUsedBytes(),
+      quotaBytes: MEDIA_QUOTA_BYTES,
+      diskFree: diskFreeBytes(),
+      engineVersion: ENGINE_VERSION,
+      startedAt
+    };
+  }
+});
+
 const server = app.listen(PORT, HOST, () => {
   console.log(`Nigraan Cloud Engine listening on ${HOST}:${PORT}`);
+  // v1.0.3: R2 sync (no-op when unconfigured) + conductor heartbeat.
+  if (r2Sync.configured) {
+    setTimeout(() => { runR2Sync().catch(() => {}); }, 1000);
+    setInterval(() => { runR2Sync().catch(() => {}); }, R2_SYNC_INTERVAL_MS).unref();
+  }
+  if (heartbeatClient.enabled) {
+    heartbeatClient.start().catch(() => {});
+  }
   // Auto-resume (§5): if the previous process died while live,
   // systemd restarted the PROCESS — now the engine resumes the
   // BROADCAST. Runs after listen so /health answers during retries.
@@ -2541,6 +3055,19 @@ server.on('error', (error) => {
 async function autoResumeBroadcast() {
   const state = broadcastState;
   if (!state || !state.wasLive) return;
+  // v1.0.3: never auto-resume with a proven wrong clock — wait for
+  // the startup clock check (max ~6 s), then refuse if blocked.
+  try {
+    await Promise.race([
+      clockCheckPromise,
+      new Promise((resolve) => setTimeout(resolve, 6000))
+    ]);
+  } catch {}
+  if (clockSkewBlocked()) {
+    lastError = 'Auto-resume refused: system clock skew exceeds 2s';
+    setBroadcastStatus('error');
+    return;
+  }
   if (!Array.isArray(state.playlist) || !state.playlist.length) {
     console.log('[auto-resume] wasLive but no stored playlist — not resuming');
     return;
@@ -2587,6 +3114,34 @@ async function autoResumeBroadcast() {
     });
     if (result.ok) {
       console.log('[auto-resume] broadcast resumed');
+      // v1.0.3 (§2.1): a crash mid-breaking resumes the BREAKING run,
+      // not just the playlist. The breaking run restarts from its
+      // first clip (a finite run has no mid-clip resume position —
+      // the playlist resume point is preserved underneath it and the
+      // playlist resumes there when breaking finishes/stops).
+      if (state.breaking && state.breaking.active &&
+          Array.isArray(state.breaking.mediaIds) &&
+          state.breaking.mediaIds.length) {
+        const idsOk = state.breaking.mediaIds.every((id) =>
+          mediaLibrary.find((entry) => entry.id === id)
+        ) && (!state.breaking.introMediaId ||
+          mediaLibrary.find((entry) => entry.id === state.breaking.introMediaId));
+        if (idsOk) {
+          const br = startBreakingRun({
+            mediaIds: [...state.breaking.mediaIds],
+            introMediaId: state.breaking.introMediaId || null,
+            repeat: state.breaking.repeat || 1
+          });
+          if (br.ok) {
+            console.log('[auto-resume] breaking run resumed');
+          } else {
+            console.error(`[auto-resume] breaking resume failed: ${br.message} — playlist keeps playing`);
+          }
+        } else {
+          console.error('[auto-resume] breaking media missing — breaking run dropped, playlist keeps playing');
+          saveBroadcastState({ breaking: defaultBreakingState() });
+        }
+      }
       return;
     }
     console.error(

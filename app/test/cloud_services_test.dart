@@ -22,13 +22,16 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nigraan_broadcasting_studio/config/app_config.dart';
 import 'package:nigraan_broadcasting_studio/services/api_client.dart';
 import 'package:nigraan_broadcasting_studio/services/broadcast_service.dart';
 import 'package:nigraan_broadcasting_studio/services/cloud_error.dart';
 import 'package:nigraan_broadcasting_studio/services/cloud_media_service.dart';
 import 'package:nigraan_broadcasting_studio/services/cloud_settings.dart';
+import 'package:nigraan_broadcasting_studio/services/conductor_service.dart';
 import 'package:nigraan_broadcasting_studio/services/system_health_service.dart';
+import 'package:nigraan_broadcasting_studio/services/token_storage.dart';
 
 import 'test_server.dart';
 
@@ -561,4 +564,288 @@ void main() {
         ? 'Requires --dart-define=API_BASE_URL=http://localhost:$kTestPort'
         : null,
   );
+
+  group(
+    'ConductorService (v1.0.3, live server)',
+    () {
+      late TestServer server;
+      late ApiClient api;
+      late CloudSettings settings;
+      late ConductorService conductor;
+
+      setUpAll(() async {
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        server = await TestServer.bindFixed(kTestPort);
+        settings = CloudSettings(tokenStorage: InMemoryTokenStorage());
+        api = ApiClient(
+          authHeaders: _authHeaders,
+          onTransportFailure: () => conductor.noteTransportFailure(),
+        );
+        conductor = ConductorService(api, settings);
+      });
+
+      tearDownAll(() async {
+        await server.close();
+        AppConfig.runtimeConductorUrl = null;
+        AppConfig.runtimeLastKnownLeaderUrl = null;
+        AppConfig.conductorFallbackActive = false;
+      });
+
+      setUp(() {
+        AppConfig.runtimeBaseUrl = null;
+        AppConfig.runtimeConductorUrl = server.baseUrl;
+        // Re-sync the leader AppConfig applies from the settings
+        // instance (saveLastKnownLeaderUrl applies it, but the
+        // in-memory value survives across tests in this group).
+        AppConfig.runtimeLastKnownLeaderUrl =
+            settings.savedLastKnownLeaderUrl;
+        AppConfig.conductorFallbackActive = false;
+        server.clearRoutes();
+        server.clearRequests();
+        _stubConductorRoutes(server);
+        conductor.servers = [];
+        conductor.state = null;
+        conductor.failoverHistory = [];
+        conductor.lastError = null;
+      });
+
+      test('refresh loads servers, state and history and records '
+          'the leader', () async {
+        await conductor.refresh();
+        expect(conductor.mode, ConductorConnectionMode.conductor);
+        expect(conductor.servers.length, 2);
+        expect(conductor.leader?.id, 'primary');
+        expect(conductor.leader?.status, 'leader');
+        expect(conductor.backup?.id, 'backup-1');
+        expect(conductor.backup?.status, 'standby');
+        expect(conductor.state?.leaderLabel, 'Primary');
+        expect(conductor.state?.currentItemId, 'media-1');
+        expect(conductor.state?.r2Bytes, 10 * 1024 * 1024 * 1024);
+        expect(conductor.failoverHistory.length, 1);
+        expect(conductor.failoverHistory.first.to, 'backup-1');
+        expect(conductor.lastError, isNull);
+        // The leader's direct URL is recorded for fallback.
+        expect(settings.savedLastKnownLeaderUrl, server.baseUrl);
+        expect(AppConfig.lastKnownLeaderUrl, server.baseUrl);
+      });
+
+      test('refresh parses a map-shaped servers payload', () async {
+        server.route('GET', '/api/conductor/servers', json: {
+          'success': true,
+          'servers': {
+            'primary': {
+              'name': 'Primary',
+              'role': 'primary',
+              'status': 'leader',
+              'baseUrl': server.baseUrl,
+            },
+          },
+        });
+        await conductor.refresh();
+        expect(conductor.servers.length, 1);
+        expect(conductor.servers.first.id, 'primary');
+        expect(conductor.leader?.name, 'Primary');
+      });
+
+      test('refresh keeps last-known data and falls back when the '
+          'conductor answers an error', () async {
+        await conductor.refresh();
+        expect(conductor.servers.length, 2);
+        server.clearRoutes();
+        server.route('GET', '/api/conductor/servers',
+            status: 500,
+            json: {'success': false, 'error': 'boom'});
+        await conductor.refresh();
+        // Stale data stays on screen, honestly, and the app falls
+        // back to the last-known leader instead of going dead.
+        expect(conductor.servers.length, 2);
+        expect(conductor.state, isNotNull);
+        expect(conductor.mode, ConductorConnectionMode.fallback);
+        expect(AppConfig.conductorFallbackActive, isTrue);
+        expect(
+          conductor.lastError,
+          contains('using last-known leader'),
+        );
+      });
+
+      test('transport failure falls back to the last-known leader '
+          'and recovers', () async {
+        await conductor.refresh();
+        expect(settings.savedLastKnownLeaderUrl, server.baseUrl);
+        // The leader engine does not serve conductor routes: 404
+        // them (the fake server plays the leader now).
+        server.route('GET', '/api/conductor/servers',
+            status: 404,
+            json: {'success': false, 'error': 'not found'});
+        server.route('GET', '/api/conductor/state',
+            status: 404,
+            json: {'success': false, 'error': 'not found'});
+        server.route('GET', '/api/conductor/failover-history',
+            status: 404,
+            json: {'success': false, 'error': 'not found'});
+        // The conductor itself is now unreachable (dead port).
+        AppConfig.runtimeConductorUrl = 'http://localhost:1';
+        await conductor.refresh();
+        expect(conductor.mode, ConductorConnectionMode.fallback);
+        expect(AppConfig.conductorFallbackActive, isTrue);
+        // The exact wording depends on the failure kind (a dead
+        // conductor is "unreachable", an erroring one is an
+        // "error") — and in this sandbox a dead localhost port is
+        // answered with an empty HTTP 400 instead of refused, so
+        // assert the shared honest part, not the kind word.
+        expect(
+          conductor.lastError,
+          contains('using last-known leader'),
+        );
+        // Last-known data stays on screen.
+        expect(conductor.servers.length, 2);
+        // Later calls go directly to the last-known leader.
+        expect(
+          api.endpoint('/api/broadcast/status').toString(),
+          '${server.baseUrl}/api/broadcast/status',
+        );
+        final status = await api.get('/api/broadcast/status');
+        expect(status['status'], 'live');
+        // Recovery: the conductor answers again.
+        AppConfig.runtimeConductorUrl = server.baseUrl;
+        _stubConductorRoutes(server);
+        expect(await conductor.probeConductor(), isTrue);
+        expect(conductor.mode, ConductorConnectionMode.conductor);
+        expect(AppConfig.conductorFallbackActive, isFalse);
+      });
+
+      test('switchLeader posts the target and marks the token '
+          'operator', () async {
+        await conductor.refresh();
+        expect(settings.tokenRole, isNull);
+        final result = await conductor.switchLeader('backup-1');
+        expect(result['success'], isTrue);
+        final switchCall = server.requests.lastWhere(
+          (r) => r.path == '/api/conductor/switch',
+        );
+        expect(switchCall.method, 'POST');
+        expect(
+          jsonDecode(switchCall.body)['targetServerId'],
+          'backup-1',
+        );
+        expect(settings.tokenRole, 'operator');
+      });
+
+      test('switchLeader maps a 403 to read-only', () async {
+        server.route('POST', '/api/conductor/switch',
+            status: 403,
+            json: {'success': false, 'error': 'read-only token'});
+        await expectLater(
+          conductor.switchLeader('backup-1'),
+          throwsA(
+            isA<CloudHttpException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              403,
+            ),
+          ),
+        );
+        expect(settings.tokenRole, 'read-only');
+      });
+    },
+    // Same dart-define requirement as the live group above.
+    skip: !AppConfig.isConfigured
+        ? 'Requires --dart-define=API_BASE_URL=http://localhost:$kTestPort'
+        : null,
+  );
+}
+
+/// Fake-conductor routes for the v1.0.3 ConductorService group:
+/// two servers (primary leader + backup standby), conductor state
+/// with a leader + cursor + quota, one failover event, a switch
+/// endpoint and a broadcast status (the leader's direct answer).
+void _stubConductorRoutes(TestServer server) {
+  const gb = 1024 * 1024 * 1024;
+  server.route('GET', '/api/conductor/servers', json: {
+    'success': true,
+    'servers': [
+      {
+        'serverId': 'primary',
+        'name': 'Primary',
+        'role': 'primary',
+        'status': 'leader',
+        'baseUrl': server.baseUrl,
+        'lastSeen': '2026-12-01T10:00:00.000Z',
+        'engineVersion': '1.0.3',
+        'usedBytes': 50 * gb,
+        'quotaBytes': 150 * gb,
+        'diskFree': 100 * gb,
+        'r2Bytes': 10 * gb,
+        'ingestRateGBperDay': 5,
+        'destinations': {
+          'facebook': {'state': 'live'},
+          'youtube': {'state': 'live'},
+        },
+      },
+      {
+        'serverId': 'backup-1',
+        'name': 'Backup',
+        'role': 'backup',
+        'status': 'standby',
+        'baseUrl': 'https://backup.example.test',
+        'lastSeen': '2026-12-01T10:00:05.000Z',
+        'engineVersion': '1.0.3',
+        'usedBytes': 50 * gb,
+        'quotaBytes': 150 * gb,
+        'diskFree': 100 * gb,
+        'r2Bytes': 10 * gb,
+        'ingestRateGBperDay': 5,
+        'destinations': {
+          'facebook': {'state': 'live'},
+          'youtube': {'state': 'live'},
+        },
+      },
+    ],
+  });
+  server.route('GET', '/api/conductor/state', json: {
+    'success': true,
+    'leader': {
+      'serverId': 'primary',
+      'name': 'Primary',
+      'role': 'primary',
+      'baseUrl': server.baseUrl,
+    },
+    'cursor': {
+      'currentItemId': 'media-1',
+      'offsetSec': 42,
+      'startedAt': '2026-12-01T09:00:00.000Z',
+    },
+    'breaking': {'active': false},
+    'quota': {
+      'primary': {
+        'usedBytes': 50 * gb,
+        'quotaBytes': 150 * gb,
+        'r2Bytes': 10 * gb,
+      },
+    },
+  });
+  server.route('GET', '/api/conductor/failover-history', json: {
+    'success': true,
+    'history': [
+      {
+        'at': '2026-12-01T10:00:00.000Z',
+        'from': 'primary',
+        'to': 'backup-1',
+        'reason': 'leader down',
+      },
+    ],
+  });
+  server.route('POST', '/api/conductor/switch', json: {
+    'success': true,
+    'message': 'Switched to backup-1.',
+    'leader': 'backup-1',
+  });
+  server.route('GET', '/api/broadcast/status', json: {
+    'success': true,
+    'status': 'live',
+    'startedAt': '2026-12-01T09:00:00.000Z',
+    'lastError': null,
+    'playlistCount': 3,
+    'destinations': [],
+  });
 }

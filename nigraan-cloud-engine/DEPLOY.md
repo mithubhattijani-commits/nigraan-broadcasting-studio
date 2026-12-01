@@ -397,3 +397,44 @@ curl http://127.0.0.1:3000/health
 - **YouTube privacy calls** time out after 10 s each; the
   double-start race is closed (stop during starting → 409
   `{error:"starting"}`); the orphan sweep covers the breaking child.
+
+## 13. v1.0.3 — implemented (free multi-server foundation)
+
+- **Persisted breaking state, clock-skew guard, state export/import,
+  R2 sync, retention, conductor heartbeat** — see API.md §v1.0.3.
+  No behaviour change when R2 / conductor are unconfigured.
+- **R2 bucket:** `nigraan-broadcasting-media` (Cloudflare free 10 GB
+  tier). The engine's R2 API token is read/write on that bucket ONLY.
+
+## 14. Secrets runbook — per-server `.env` provisioning (v1.0.3 §2.4)
+
+Every server (primary AND backup) gets the SAME `.env` values for the
+shared secrets, provisioned by hand on each machine — never copied
+through R2, the conductor (Durable Object), or the app:
+
+1. On the operator's machine, generate the shared values ONCE:
+   `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
+   (twice — `API_TOKEN_OPERATOR`, `API_TOKEN_READONLY`).
+2. Copy the SAME `API_TOKEN_OPERATOR`, `API_TOKEN_READONLY`,
+   `FACEBOOK_RTMPS_URL`, `YOUTUBE_RTMPS_URL`, YouTube OAuth tokens,
+   Facebook Page tokens, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
+   `R2_SECRET_ACCESS_KEY`, `CONDUCTOR_REGISTER_SECRET` into each
+   server's `.env`. The two servers differ ONLY in `SERVER_ID`,
+   `SERVER_ROLE` (`primary` / `backup`), `SERVER_BASE_URL`, and
+   `HOST`/`PORT` if the machine differs.
+3. `chmod 600 .env`, never commit it, never paste it into chat,
+   screenshots, R2 objects, conductor state, or the app. The app
+   holds ONLY its own API token (secure storage) and the conductor
+   URL — never stream keys, never R2 keys, never the register secret.
+4. **Rotation:** generate a new value, put it in BOTH servers' `.env`
+   (and, for the conductor secrets, update the Worker secret with
+   `wrangler secret put`), restart both engines, THEN revoke the old
+   value (R2 token / API token). Rotating one server at a time leaves
+   the other server on the old value — do both before revoking.
+   The R2 token secret is shown ONCE at creation; if it is lost,
+   revoke the token and mint a new one (same procedure).
+5. **Conductor secrets** (`CONDUCTOR_OPERATOR_TOKEN`,
+   `CONDUCTOR_REGISTER_SECRET`) live ONLY as Worker secrets
+   (`wrangler secret put ...`) and in the engines' `.env`
+   (register secret only). They are never in `wrangler.toml`, never
+   in git, never in the Durable Object state.

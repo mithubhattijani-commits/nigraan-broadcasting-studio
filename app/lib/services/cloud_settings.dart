@@ -28,6 +28,27 @@ class CloudSettings {
 
   static const String baseUrlKey = 'nbs_cloud_base_url';
 
+  /// Conductor URL (v1.0.3, contract §5.1): the Cloudflare Worker
+  /// that forwards `/api/*` to the current leader. A plain URL,
+  /// not a secret — same storage as the server URL.
+  static const String conductorUrlKey = 'nbs_conductor_url';
+
+  /// Last-known leader URL (v1.0.3, contract §5.1): the direct
+  /// base URL of whichever server the conductor last reported as
+  /// leader. Recorded by ConductorService on every successful
+  /// conductor read; used ONLY as the fallback when the conductor
+  /// is unreachable. A plain URL, not a secret.
+  static const String lastKnownLeaderUrlKey =
+      'nbs_last_known_leader_url';
+
+  /// Auto-failover preference (v1.0.3, contract §5.2): the
+  /// operator's intent, stored on this device. NOTE — the
+  /// conductor (contract §4.3) exposes no endpoint to change its
+  /// promotion policy, so this is a local preference, not a
+  /// server setting: the conductor auto-promotes a healthy standby
+  /// when the leader is down, and only then.
+  static const String autoFailoverKey = 'nbs_auto_failover';
+
   /// Legacy v1.0.1 token key in SharedPreferences — read ONCE for
   /// the migration, then deleted. Never written again.
   static const String legacyApiTokenKey = 'nbs_cloud_api_token';
@@ -37,6 +58,16 @@ class CloudSettings {
   String? _savedBaseUrl;
   String? _savedApiToken;
   bool _loaded = false;
+
+  /// The conductor URL the user saved in Settings (null = none).
+  String? _savedConductorUrl;
+
+  /// The last-known leader URL (null = none reported yet).
+  String? _savedLastKnownLeaderUrl;
+
+  /// Auto-failover preference (default true = the conductor may
+  /// promote a healthy standby; see [autoFailoverKey]).
+  bool _autoFailover = true;
 
   /// Token role as proven by the server so far: `'operator'`,
   /// `'read-only'`, or null when no write has been attempted yet.
@@ -48,6 +79,16 @@ class CloudSettings {
 
   /// The URL the user saved in Settings (null = none saved).
   String? get savedBaseUrl => _savedBaseUrl;
+
+  /// The conductor URL the user saved in Settings (null = none).
+  String? get savedConductorUrl => _savedConductorUrl;
+
+  /// The last-known leader URL (null = none reported yet).
+  String? get savedLastKnownLeaderUrl => _savedLastKnownLeaderUrl;
+
+  /// Auto-failover preference (true = the conductor may promote a
+  /// healthy standby when the leader is down).
+  bool get autoFailover => _autoFailover;
 
   /// The token the user saved in Settings (null = none saved).
   /// Only ever pre-fills the obscured Settings field — never logged
@@ -74,6 +115,9 @@ class CloudSettings {
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     _savedBaseUrl = prefs.getString(baseUrlKey);
+    _savedConductorUrl = prefs.getString(conductorUrlKey);
+    _savedLastKnownLeaderUrl = prefs.getString(lastKnownLeaderUrlKey);
+    _autoFailover = prefs.getBool(autoFailoverKey) ?? true;
     _tokenRole = prefs.getString(_tokenRoleKey);
     _savedApiToken = await _tokenStorage.readToken();
     if (_savedApiToken == null || _savedApiToken!.isEmpty) {
@@ -136,17 +180,82 @@ class CloudSettings {
     _applyUrl();
   }
 
-  /// Clears both saved values (back to the dart-define default, no
-  /// token).
+  /// Saves a conductor URL. An empty URL clears it (back to
+  /// direct-to-server mode). Throws [ArgumentError] for an invalid
+  /// non-empty URL — same rule as the server URL.
+  Future<void> saveConductorUrl(String conductorUrl) async {
+    final url = conductorUrl.trim();
+    if (url.isNotEmpty && !isValidBaseUrl(url)) {
+      throw ArgumentError(
+        'Conductor URL must start with https:// '
+        '(or http://localhost for testing).',
+      );
+    }
+    final prefs = await SharedPreferences.getInstance();
+    if (url.isEmpty) {
+      await prefs.remove(conductorUrlKey);
+      _savedConductorUrl = null;
+    } else {
+      await prefs.setString(conductorUrlKey, url);
+      _savedConductorUrl = url;
+    }
+    // Clearing the conductor ends any fallback to the last-known
+    // leader — the app goes back to talking directly to the server.
+    if (url.isEmpty) AppConfig.conductorFallbackActive = false;
+    _applyUrl();
+  }
+
+  /// Records the direct base URL of the server the conductor last
+  /// reported as leader. Called by ConductorService, never typed
+  /// by the user. An empty URL clears it. Throws [ArgumentError]
+  /// for an invalid non-empty URL.
+  Future<void> saveLastKnownLeaderUrl(String leaderUrl) async {
+    final url = leaderUrl.trim();
+    if (url.isNotEmpty && !isValidBaseUrl(url)) {
+      throw ArgumentError(
+        'Leader URL must start with https:// '
+        '(or http://localhost for testing).',
+      );
+    }
+    final prefs = await SharedPreferences.getInstance();
+    if (url.isEmpty) {
+      await prefs.remove(lastKnownLeaderUrlKey);
+      _savedLastKnownLeaderUrl = null;
+    } else {
+      await prefs.setString(lastKnownLeaderUrlKey, url);
+      _savedLastKnownLeaderUrl = url;
+    }
+    _applyUrl();
+  }
+
+  /// Saves the operator's auto-failover preference (local only —
+  /// see [autoFailoverKey]).
+  Future<void> setAutoFailover(bool value) async {
+    _autoFailover = value;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(autoFailoverKey, value);
+  }
+
+  /// Clears all saved values (server URL + token + conductor URL
+  /// + last-known leader + auto-failover preference) and ends any
+  /// conductor fallback — back to the dart-define default, no
+  /// token, direct mode.
   Future<void> clear() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(baseUrlKey);
+    await prefs.remove(conductorUrlKey);
+    await prefs.remove(lastKnownLeaderUrlKey);
+    await prefs.remove(autoFailoverKey);
     await prefs.remove(legacyApiTokenKey);
     await prefs.remove(_tokenRoleKey);
     await _tokenStorage.deleteToken();
     _savedBaseUrl = null;
+    _savedConductorUrl = null;
+    _savedLastKnownLeaderUrl = null;
+    _autoFailover = true;
     _savedApiToken = null;
     _tokenRole = null;
+    AppConfig.conductorFallbackActive = false;
     _applyUrl();
   }
 
@@ -180,6 +289,15 @@ class CloudSettings {
     AppConfig.runtimeBaseUrl =
         (_savedBaseUrl != null && _savedBaseUrl!.isNotEmpty)
             ? _savedBaseUrl
+            : null;
+    AppConfig.runtimeConductorUrl =
+        (_savedConductorUrl != null && _savedConductorUrl!.isNotEmpty)
+            ? _savedConductorUrl
+            : null;
+    AppConfig.runtimeLastKnownLeaderUrl =
+        (_savedLastKnownLeaderUrl != null &&
+                _savedLastKnownLeaderUrl!.isNotEmpty)
+            ? _savedLastKnownLeaderUrl
             : null;
   }
 }

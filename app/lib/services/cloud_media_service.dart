@@ -51,6 +51,10 @@ class CloudMediaService {
     if (!AppConfig.isConfigured) {
       throw Exception('Cloud server URL is not configured.');
     }
+    // v1.0.3: uploads go DIRECT to the server URL, never through
+    // the conductor — a Cloudflare Worker cannot proxy a 100–300 MB
+    // video body (Workers request-size limits). All other cloud
+    // calls use the conductor when one is configured (ApiClient).
     final uri = Uri.parse('${AppConfig.apiBaseUrl}/api/media/upload');
     final sender = upload ?? MultipartUpload();
     final response = await sender.send(

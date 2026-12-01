@@ -887,3 +887,68 @@ values: `"idle"` | `"playing"` only.
   + 413, exact resume, auth matrix, orphan sweep, normalisation,
   auto-resume, alerts, honest `/health`, preview, corrupt JSON
   recovery).
+
+## v1.0.3 — implemented (free multi-server foundation: Phase 0 + Phase 1)
+
+- **Persisted breaking state (§2.1):** `data/broadcast-state.json`
+  gains `breaking: { active, headline, mediaIds, introMediaId, repeat,
+  startedAt, resumePosition: { mediaId, offsetSec } }`, written on
+  EVERY breaking transition (start / stop / finish). On process start
+  a breaking run that was active at crash/shutdown is resumed by the
+  auto-resume path: the playlist resumes at its stored position and
+  the breaking run restarts from its first clip (a finite run has no
+  mid-clip resume position — the playlist resume point is preserved
+  underneath and the playlist resumes there when breaking
+  finishes/stops). If the breaking media is missing, the breaking run
+  is dropped and the playlist keeps playing. `breaking.txt` is still
+  written as before. `GET /api/breaking/status` gains `headline`.
+- **Clock-skew guard (§2.2):** at startup the engine checks the system
+  clock against a trusted HTTPS time source (timeapi.io, fallback
+  worldtimeapi.org, then Cloudflare trace; override with
+  `CLOCK_TIME_URL`). Skew > 2 s → broadcast start and auto-resume are
+  REFUSED with `503 { "error": "clock_skew" }` and `/health` reports
+  `clockSkew: { status: "blocked", skewSec, source }`. While the check
+  is still pending a start gets `503 { "error":
+  "clock_check_pending" }`. If the time source is unreachable the
+  skew is UNKNOWN and the engine starts anyway (fail-open on an
+  unprovable check, fail-closed on a proven skew).
+- **State export / import (§2.3, operator only):**
+  `GET /api/state/export` returns `{ version: 1, exportedAt, media,
+  playlist, broadcastState, graphics }` (never secrets).
+  `POST /api/state/import` validates `version` + shape and restores
+  media + playlist + broadcast state + graphics (`.tmp` + rename,
+  `.bak` kept); refused with `409` while a broadcast is live. Media
+  FILES are not in the export — records are restored and files come
+  back via the R2 sync job (or a re-upload); a record whose file is
+  missing fails honestly at broadcast start.
+- **R2 shared media (§3, OPTIONAL):** when `R2_ACCOUNT_ID` /
+  `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` are set, uploads go to
+  R2 first (`videos/<mediaId>.<ext>`), then the local cache; media
+  records store `sha256`, `size`, `r2Key`, `r2Synced`. A background
+  job (default every 5 min, `R2_SYNC_INTERVAL_MS`) downloads only
+  missing/corrupt files from `manifest.json` (size + SHA-256
+  verified). A file with a recorded SHA-256 is NEVER played until its
+  checksum matches — a corrupt cache file makes the start fail with
+  `400` (checksum mismatch) and is re-fetched by the sync job, never
+  played. Graphics sync via `graphics/<name>` keys; bucket layout is
+  `videos/`, `graphics/`, `snapshots/broadcast-state.json`,
+  `manifest.json`. When R2 is unconfigured the engine runs exactly as
+  before (local-only, `r2Synced: false`, `GET /api/r2/status`
+  reports `configured: false`).
+- **Retention (§3.3):** `POST /api/media/retention` (operator only),
+  body `{ "days": N }` or `RETENTION_DAYS` env, deletes media older
+  than N days from R2 + local cache. NEVER deletes a file in the
+  current playlist or currently playing — those are reported in
+  `skipped: [{ id, reason: "in_playlist" }]` and kept.
+- **Conductor heartbeat:** when `CONDUCTOR_URL` +
+  `CONDUCTOR_REGISTER_SECRET` are set, the engine registers and
+  heartbeats the conductor every 10 s (leader lease, cursor, breaking
+  state, quota). `/health` reports `conductor: { configured,
+  registered, serverId, leader }` and `GET /api/broadcast/status`
+  reports `r2` + `clockSkewBlocked`.
+- `GET /api/r2/status` (any token): R2 config, bucket, synced/total
+  counts, last sync result.
+- Server tests: `npm test` now also runs `test/v103.test.js`
+  (breaking persistence round-trip, export/import round-trip,
+  checksum gate, clock-skew guard unit + integration, R2 sync with a
+  mock S3 client, heartbeat client, retention).

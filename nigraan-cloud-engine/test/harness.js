@@ -73,6 +73,9 @@ async function startEngine(extraEnv = {}) {
     'stream_targets.js',
     'youtube_privacy.js',
     'alerts.js',
+    'clock.js',
+    'r2_sync.js',
+    'heartbeat.js',
     'package.json'
   ]) {
     fs.copyFileSync(path.join(ENGINE_DIR, file), path.join(dir, file));
@@ -91,6 +94,17 @@ async function startEngine(extraEnv = {}) {
   if (fs.existsSync(logo)) {
     fs.copyFileSync(logo, path.join(dir, 'assets', 'nigraan_logo.png'));
   }
+
+  // v1.0.3: local time source for the clock-skew guard — the engine
+  // checks CLOCK_TIME_URL at startup; pointing it here makes the
+  // check fast and in-sync. Tests that need a skew override it.
+  const http = require('http');
+  const timeServer = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ dateTime: new Date().toISOString() }));
+  });
+  await new Promise((resolve) => timeServer.listen(0, '127.0.0.1', resolve));
+  const timeUrl = `http://127.0.0.1:${timeServer.address().port}/time`;
 
   const operatorToken = crypto.randomBytes(32).toString('hex');
   const readonlyToken = crypto.randomBytes(32).toString('hex');
@@ -116,6 +130,7 @@ async function startEngine(extraEnv = {}) {
     // 5 GB disk-free guard would refuse every upload. Tests that
     // cover the guard set DISK_FREE_MIN_MB explicitly.
     DISK_FREE_MIN_MB: '0',
+    CLOCK_TIME_URL: timeUrl,
     STUB_LOG: stubLog,
     STUB_FACEBOOK_URL: 'rtmps://facebook.example.com/live/fbstreamkey1',
     STUB_YOUTUBE_URL: 'rtmps://youtube.example.com/live/ytstreamkey1',
@@ -300,6 +315,7 @@ async function startEngine(extraEnv = {}) {
   }
 
   async function stop() {
+    try { timeServer.close(); } catch {}
     try {
       child.kill('SIGTERM');
     } catch {}

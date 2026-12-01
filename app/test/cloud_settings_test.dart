@@ -34,6 +34,11 @@ void main() {
 
   tearDown(() {
     AppConfig.runtimeBaseUrl = null;
+    // v1.0.3: a conductor URL / fallback left over from a test
+    // must never leak into the next test's effective base.
+    AppConfig.runtimeConductorUrl = null;
+    AppConfig.runtimeLastKnownLeaderUrl = null;
+    AppConfig.conductorFallbackActive = false;
   });
 
   CloudSettings makeSettings() =>
@@ -159,5 +164,91 @@ void main() {
     expect(settings.hasSavedToken, isFalse);
     expect(await tokenStorage.readToken(), isNull);
     expect(AppConfig.apiBaseUrl, _defineUrl);
+  });
+
+  // --- v1.0.3: conductor URL, last-known leader, auto-failover ---
+
+  test('v1.0.3: saveConductorUrl persists and routes ApiClient '
+      'through the conductor', () async {
+    final settings = makeSettings();
+    await settings.load();
+    await settings.saveConductorUrl('https://conductor.test');
+    expect(AppConfig.isConductorConfigured, isTrue);
+    expect(AppConfig.conductorUrl, 'https://conductor.test');
+    // The effective base is the conductor, not the server URL.
+    expect(AppConfig.effectiveApiBaseUrl, 'https://conductor.test');
+    // A fresh instance reads the same persisted value.
+    final reloaded = makeSettings();
+    await reloaded.load();
+    expect(reloaded.savedConductorUrl, 'https://conductor.test');
+    expect(AppConfig.effectiveApiBaseUrl, 'https://conductor.test');
+  });
+
+  test('v1.0.3: empty conductor URL clears back to direct mode',
+      () async {
+    final settings = makeSettings();
+    await settings.load();
+    await settings.saveConductorUrl('https://conductor.test');
+    expect(AppConfig.isConductorConfigured, isTrue);
+    await settings.saveConductorUrl('');
+    expect(settings.savedConductorUrl, isNull);
+    expect(AppConfig.isConductorConfigured, isFalse);
+    expect(AppConfig.effectiveApiBaseUrl, _defineUrl);
+  });
+
+  test('v1.0.3: saveConductorUrl rejects a non-https URL', () async {
+    final settings = makeSettings();
+    await settings.load();
+    expect(
+      () => settings.saveConductorUrl('http://192.168.1.5:8787'),
+      throwsArgumentError,
+    );
+    expect(AppConfig.isConductorConfigured, isFalse);
+  });
+
+  test('v1.0.3: last-known leader persists and is the fallback base '
+      'only while fallback is active', () async {
+    final settings = makeSettings();
+    await settings.load();
+    await settings.saveConductorUrl('https://conductor.test');
+    await settings.saveLastKnownLeaderUrl('https://leader.test');
+    expect(settings.savedLastKnownLeaderUrl, 'https://leader.test');
+    // Fallback inactive: the conductor is still the effective base.
+    expect(AppConfig.effectiveApiBaseUrl, 'https://conductor.test');
+    AppConfig.conductorFallbackActive = true;
+    expect(AppConfig.effectiveApiBaseUrl, 'https://leader.test');
+    AppConfig.conductorFallbackActive = false;
+    // A fresh instance reads the same persisted leader.
+    final reloaded = makeSettings();
+    await reloaded.load();
+    expect(reloaded.savedLastKnownLeaderUrl, 'https://leader.test');
+  });
+
+  test('v1.0.3: autoFailover defaults to true and persists',
+      () async {
+    final settings = makeSettings();
+    await settings.load();
+    expect(settings.autoFailover, isTrue);
+    await settings.setAutoFailover(false);
+    expect(settings.autoFailover, isFalse);
+    final reloaded = makeSettings();
+    await reloaded.load();
+    expect(reloaded.autoFailover, isFalse);
+  });
+
+  test('v1.0.3: clear removes the conductor URL, leader and '
+      'auto-failover preference', () async {
+    final settings = makeSettings();
+    await settings.load();
+    await settings.saveConductorUrl('https://conductor.test');
+    await settings.saveLastKnownLeaderUrl('https://leader.test');
+    await settings.setAutoFailover(false);
+    await settings.clear();
+    expect(settings.savedConductorUrl, isNull);
+    expect(settings.savedLastKnownLeaderUrl, isNull);
+    expect(settings.autoFailover, isTrue);
+    expect(AppConfig.isConductorConfigured, isFalse);
+    expect(AppConfig.conductorFallbackActive, isFalse);
+    expect(AppConfig.effectiveApiBaseUrl, _defineUrl);
   });
 }

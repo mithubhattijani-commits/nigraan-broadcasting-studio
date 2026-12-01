@@ -12,6 +12,24 @@ class AppConfig {
 
   static String? _runtimeBaseUrl;
 
+  /// Conductor URL saved in Settings (v1.0.3, contract §5.1):
+  /// the Cloudflare Worker that forwards `/api/*` to the current
+  /// leader server. Null/empty = no conductor — the app talks
+  /// directly to [apiBaseUrl] exactly as before.
+  static String? _runtimeConductorUrl;
+
+  /// Last-known leader URL (v1.0.3, contract §5.1): the direct
+  /// base URL of whichever server the conductor last reported as
+  /// leader. Used ONLY as the fallback when the conductor is
+  /// unreachable — never as a silently-pretended conductor.
+  static String? _runtimeLastKnownLeaderUrl;
+
+  /// True while the app is falling back to the last-known leader
+  /// because the conductor is unreachable (v1.0.3). Runtime-only,
+  /// never persisted — a fresh launch always tries the conductor
+  /// first and says so honestly when it cannot reach it.
+  static bool conductorFallbackActive = false;
+
   /// Effective server URL: the Settings value when one was saved,
   /// otherwise the dart-define default. A trailing slash is trimmed
   /// (audit 1.27): a pasted `https://…xyz/` must not produce
@@ -25,6 +43,51 @@ class AppConfig {
 
   /// Runtime override from Settings (null = use the dart-define).
   static set runtimeBaseUrl(String? value) => _runtimeBaseUrl = value;
+
+  /// Conductor URL from Settings, trailing slash trimmed.
+  /// Empty = no conductor configured.
+  static String get conductorUrl {
+    final raw = _runtimeConductorUrl ?? '';
+    return raw.endsWith('/') && raw.length > 1
+        ? raw.substring(0, raw.length - 1)
+        : raw;
+  }
+
+  /// Runtime override from Settings (null = no conductor).
+  static set runtimeConductorUrl(String? value) =>
+      _runtimeConductorUrl = value;
+
+  /// Last-known leader URL from Settings, trailing slash trimmed.
+  static String get lastKnownLeaderUrl {
+    final raw = _runtimeLastKnownLeaderUrl ?? '';
+    return raw.endsWith('/') && raw.length > 1
+        ? raw.substring(0, raw.length - 1)
+        : raw;
+  }
+
+  /// Runtime override from Settings (null = none known yet).
+  static set runtimeLastKnownLeaderUrl(String? value) =>
+      _runtimeLastKnownLeaderUrl = value;
+
+  /// Whether a conductor URL is set and well-formed (same URL rule
+  /// as the server URL: https://, or http://localhost for testing).
+  static bool get isConductorConfigured =>
+      conductorUrl.isNotEmpty &&
+      (conductorUrl.startsWith('https://') ||
+          conductorUrl.startsWith('http://localhost'));
+
+  /// The base ApiClient uses for every `/api/*` call (v1.0.3,
+  /// contract §5.1): the conductor when one is configured (it
+  /// forwards to the leader); the last-known leader directly while
+  /// the conductor is unreachable; otherwise the direct server
+  /// URL — today's behaviour, unchanged.
+  static String get effectiveApiBaseUrl {
+    if (conductorFallbackActive && lastKnownLeaderUrl.isNotEmpty) {
+      return lastKnownLeaderUrl;
+    }
+    if (isConductorConfigured) return conductorUrl;
+    return apiBaseUrl;
+  }
 
   static const Duration requestTimeout =
       Duration(seconds: 30);
@@ -44,7 +107,7 @@ class AppConfig {
       Duration(seconds: 5);
 
   static bool get isConfigured =>
-      apiBaseUrl.isNotEmpty &&
-      (apiBaseUrl.startsWith('https://') ||
-       apiBaseUrl.startsWith('http://localhost'));
+      effectiveApiBaseUrl.isNotEmpty &&
+      (effectiveApiBaseUrl.startsWith('https://') ||
+       effectiveApiBaseUrl.startsWith('http://localhost'));
 }

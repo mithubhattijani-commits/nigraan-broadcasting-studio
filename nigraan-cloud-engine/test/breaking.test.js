@@ -45,6 +45,7 @@ async function main() {
     assert.deepEqual(res.json.breaking, {
       active: false,
       status: 'idle',
+      headline: null,
       mediaIds: [],
       introMediaId: null,
       repeat: 1,

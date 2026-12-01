@@ -11,12 +11,14 @@ import 'screens/breaking_news_screen.dart';
 import 'screens/graphics_control_screen.dart';
 import 'screens/media_library_screen.dart';
 import 'screens/playlist_screen.dart';
+import 'screens/servers_screen.dart';
 import 'services/api_client.dart';
 import 'services/app_update_service.dart';
 import 'services/broadcast_service.dart';
 import 'services/cloud_error.dart';
 import 'services/cloud_media_service.dart';
 import 'services/cloud_settings.dart';
+import 'services/conductor_service.dart';
 import 'services/graphics_service.dart';
 import 'services/media_library_service.dart';
 import 'services/reporter_service.dart';
@@ -100,6 +102,18 @@ class _MainNavigationState extends State<MainNavigation> {
   late final BroadcastService _broadcastService;
   late final SystemHealthService _healthService;
   late final CloudMediaService _cloudMediaService;
+
+  /// Multi-server conductor (v1.0.3, contract §5): null-safe —
+  /// created in [_buildCloudServices]; the Dashboard, Settings
+  /// and Servers screens take it as a nullable service, like the
+  /// other cloud services.
+  ConductorService? _conductorService;
+
+  /// Last effective API base the Graphics/Reporter services were
+  /// built for — when the conductor fallback switches the base,
+  /// they are rebuilt (they capture the base in the constructor).
+  String? _lastEffectiveBaseUrl;
+
   late GraphicsService _graphicsService;
   late ReporterService _reporterService;
 
@@ -158,20 +172,43 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   void _buildCloudServices() {
-    _apiClient = ApiClient(authHeaders: _cloudSettings.authHeaders);
+    _apiClient = ApiClient(
+      authHeaders: _cloudSettings.authHeaders,
+      // v1.0.3: a transport failure (conductor unreachable) falls
+      // back to the last-known leader — the conductor service owns
+      // that switch and says so honestly.
+      onTransportFailure: () => _conductorService?.noteTransportFailure(),
+    );
     _broadcastService = BroadcastService(_apiClient);
     _healthService = SystemHealthService(_broadcastService);
     _cloudMediaService = CloudMediaService(_apiClient, _cloudSettings);
+    _conductorService = ConductorService(_apiClient, _cloudSettings);
+    _conductorService?.addListener(_onConductorChanged);
     _rebuildGraphicsService();
   }
 
+  /// Rebuilds the Graphics/Reporter services when the conductor
+  /// fallback switches the effective API base (v1.0.3) — they
+  /// capture the base in the constructor. A no-op when the base
+  /// did not change, so the 10 s conductor refresh does not
+  /// rebuild them every poll.
+  void _onConductorChanged() {
+    final effective = AppConfig.effectiveApiBaseUrl;
+    if (effective == _lastEffectiveBaseUrl) return;
+    _rebuildGraphicsService();
+    if (mounted) setState(() {});
+  }
+
   void _rebuildGraphicsService() {
+    // v1.0.3: graphics calls route through the conductor when one
+    // is configured (same effective base as ApiClient).
+    _lastEffectiveBaseUrl = AppConfig.effectiveApiBaseUrl;
     _graphicsService = GraphicsService(
-      baseUrl: AppConfig.apiBaseUrl,
+      baseUrl: AppConfig.effectiveApiBaseUrl,
       getAuthHeaders: _cloudSettings.authHeaders,
     );
     _reporterService = ReporterService(
-      baseUrl: AppConfig.apiBaseUrl,
+      baseUrl: AppConfig.effectiveApiBaseUrl,
       getAuthHeaders: _cloudSettings.authHeaders,
     );
   }
@@ -185,10 +222,12 @@ class _MainNavigationState extends State<MainNavigation> {
 
   /// Called by Settings after the URL/token change: rebuild the
   /// GraphicsService from the new settings and reload the cloud
-  /// playlist.
+  /// playlist. Also re-probes the conductor (v1.0.3): a newly
+  /// saved Conductor URL takes effect immediately.
   Future<void> _applyCloudSettingsChanged() async {
     _rebuildGraphicsService();
     await _loadCloudPlaylist();
+    unawaited(_conductorService?.refresh());
     if (mounted) setState(() {});
   }
 
@@ -294,6 +333,7 @@ class _MainNavigationState extends State<MainNavigation> {
     // outlives the widget tree (test invariant). In production the
     // shell is never disposed, so this changes nothing at runtime.
     UnityAdsService.cancelAppOpenRetry();
+    _conductorService?.removeListener(_onConductorChanged);
     _cloudSyncDebounce?.cancel();
     _playlistEngine.removeListener(_onLocalPlaylistChanged);
     _playlistEngine.dispose();
@@ -316,6 +356,7 @@ class _MainNavigationState extends State<MainNavigation> {
         reporterService: _reporterService,
         cloudMediaService: _cloudMediaService,
         cloudSettings: _cloudSettings,
+        conductorService: _conductorService,
         introCloudMediaId: _introCloudMediaId,
         isVisible: selectedIndex == 0,
         cloudPlaylistCount: _cloudPlaylistIds.length,
@@ -331,6 +372,11 @@ class _MainNavigationState extends State<MainNavigation> {
         introCloudMediaId: _introCloudMediaId,
       ),
       MediaLibraryScreen(cloudMediaService: _cloudMediaService),
+      ServersScreen(
+        conductorService: _conductorService,
+        cloudSettings: _cloudSettings,
+        cloudMediaService: _cloudMediaService,
+      ),
       SettingsScreen(
         cloudSettings: _cloudSettings,
         graphicsService: _graphicsService,
@@ -370,6 +416,11 @@ class _MainNavigationState extends State<MainNavigation> {
           NavigationDestination(
             icon: Icon(Icons.video_library_outlined),
             label: 'Library',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.dns_outlined),
+            selectedIcon: Icon(Icons.dns, color: redColor),
+            label: 'Servers',
           ),
           NavigationDestination(
             icon: Icon(Icons.settings_outlined),
@@ -591,6 +642,13 @@ class DashboardScreen extends StatefulWidget {
   /// read-only.
   final CloudSettings? cloudSettings;
 
+  /// Multi-server conductor (v1.0.3) — the dashboard shows the
+  /// leader badge from its state when a conductor is configured,
+  /// and the honest fallback note while the conductor is
+  /// unreachable. Null = no conductor wired (badge hidden,
+  /// dashboard otherwise unchanged).
+  final ConductorService? conductorService;
+
   /// Maps a local intro-video path to its cloud media id (the
   /// intro has a cloud id only if that video was uploaded).
   /// Passed through to the Breaking News screen opened from the
@@ -619,6 +677,7 @@ class DashboardScreen extends StatefulWidget {
     this.reporterService,
     this.cloudMediaService,
     this.cloudSettings,
+    this.conductorService,
     this.introCloudMediaId,
     this.isVisible = true,
     this.cloudPlaylistCount = 0,
@@ -687,9 +746,17 @@ class _DashboardScreenState extends State<DashboardScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.conductorService?.addListener(_onConductorChanged);
     _loadLocalCounts();
     _refreshAll();
     _schedulePoll(AppConfig.statusRefreshInterval);
+  }
+
+  /// Conductor state changed (v1.0.3) — leader badge / fallback
+  /// note need a rebuild. The conductor service only notifies on
+  /// real changes, never on its no-conductor early return.
+  void _onConductorChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -745,6 +812,7 @@ class _DashboardScreenState extends State<DashboardScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.conductorService?.removeListener(_onConductorChanged);
     _pollTimer?.cancel();
     super.dispose();
   }
@@ -820,6 +888,10 @@ class _DashboardScreenState extends State<DashboardScreen>
       return;
     }
     _fetchingStatus = true;
+    // v1.0.3: refresh the conductor state on the same cadence as
+    // the status poll (fail-soft — a dead conductor never breaks
+    // the status poll; refresh() keeps last-known data + error).
+    unawaited(_refreshConductor());
     try {
       final status = await service.getStatus();
       if (!mounted) return;
@@ -857,6 +929,48 @@ class _DashboardScreenState extends State<DashboardScreen>
     } finally {
       _fetchingStatus = false;
     }
+  }
+
+  Future<void> _refreshConductor() async {
+    final service = widget.conductorService;
+    if (service == null || !service.isConductorConfigured) return;
+    try {
+      await service.refresh();
+    } catch (_) {
+      // Conductor refresh is fail-soft by design (it catches its
+      // own errors) — this is a backstop so a stray throw can
+      // never break the dashboard poll.
+    }
+  }
+
+  /// Leader badge (v1.0.3, contract §5.2) from conductor state
+  /// when available: "LIVE on Primary" / "LIVE on Backup —
+  /// failed over 14:32" while live, "Leader: Primary" while
+  /// offline. Null = no conductor state — the dashboard is then
+  /// exactly as before (no badge, no fake claim).
+  String? get _leaderBadgeLabel {
+    final service = widget.conductorService;
+    final conductorState = service?.state;
+    if (service == null || conductorState == null) return null;
+    final label = conductorState.leaderLabel;
+    if (!_apiSaysLive) return 'Leader: $label';
+    if (conductorState.leaderRole == 'backup') {
+      DateTime? failedOverAt;
+      for (final event in service.failoverHistory) {
+        final to = event.to;
+        if (to != null &&
+            (to == conductorState.leaderId ||
+                to == conductorState.leaderName) &&
+            event.at != null) {
+          failedOverAt = event.at;
+        }
+      }
+      return failedOverAt != null
+          ? 'LIVE on Backup — failed over '
+              '${ConductorService.timeOfDay(failedOverAt)}'
+          : 'LIVE on Backup';
+    }
+    return 'LIVE on Primary';
   }
 
   BroadcastDisplayState _mapApiStatus(String apiStatus) {
@@ -1222,6 +1336,20 @@ class _DashboardScreenState extends State<DashboardScreen>
                           fontSize: 12,
                         ),
                       ),
+                      // v1.0.3: while the conductor is unreachable
+                      // the app talks to the last-known leader —
+                      // say so here, never silently.
+                      if (widget.conductorService?.isFallback == true) ...[
+                        const SizedBox(height: 4),
+                        const Text(
+                          'Conductor unreachable — using last-known '
+                          'leader.',
+                          style: TextStyle(
+                            color: Colors.orangeAccent,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
                       if (widget.cloudSyncNote != null) ...[
                         const SizedBox(height: 4),
                         Text(
@@ -1283,6 +1411,34 @@ class _DashboardScreenState extends State<DashboardScreen>
                   ],
                 ),
                 const SizedBox(height: 15),
+                // v1.0.3 leader badge (contract §5.2): which server
+                // is actually live, from conductor state. Shown
+                // only when the conductor has reported state —
+                // otherwise nothing (no fake claim).
+                if (_leaderBadgeLabel != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: greenColor.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        _leaderBadgeLabel!,
+                        style: const TextStyle(
+                          color: greenColor,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_leaderBadgeLabel != null)
+                  const SizedBox(height: 10),
                 // Real live preview (v1.0.2 contract §3): the
                 // current program-output snapshot from the server,
                 // refreshed ~5 s while this tab is visible. On
@@ -1784,6 +1940,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _urlController = TextEditingController();
   final _tokenController = TextEditingController();
 
+  /// Conductor URL (v1.0.3, contract §5.1): the Cloudflare Worker
+  /// that forwards `/api/*` to the current leader. Empty = no
+  /// conductor (direct to the server URL, today's behaviour).
+  final _conductorController = TextEditingController();
+
   bool _savingSettings = false;
   String? _settingsMessage;
   bool _settingsError = false;
@@ -1812,6 +1973,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _urlController.text = widget.cloudSettings.savedBaseUrl ?? '';
       _tokenController.text = widget.cloudSettings.savedApiToken ?? '';
+      _conductorController.text =
+          widget.cloudSettings.savedConductorUrl ?? '';
       _settingsLoaded = true;
     });
     await _loadAlertStatus();
@@ -1856,6 +2019,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _urlController.dispose();
     _tokenController.dispose();
+    _conductorController.dispose();
     super.dispose();
   }
 
@@ -1870,6 +2034,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await widget.cloudSettings.save(
         baseUrl: _urlController.text,
         apiToken: _tokenController.text,
+      );
+      // v1.0.3: the Conductor URL is saved separately (empty =
+      // clear, back to direct mode). An invalid conductor URL
+      // throws here — the server URL + token above are already
+      // saved, and the error is shown, never swallowed.
+      await widget.cloudSettings.saveConductorUrl(
+        _conductorController.text,
       );
       await widget.onCloudSettingsChanged();
       if (!mounted) return;
@@ -1892,7 +2063,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _savingSettings = false;
           _settingsError = false;
           _settingsMessage =
-              'Saved — connected to ${AppConfig.apiBaseUrl}.';
+              'Saved — connected to ${AppConfig.effectiveApiBaseUrl}.';
         });
       } catch (e) {
         if (!mounted) return;
@@ -1921,6 +2092,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _urlController.text = '';
       _tokenController.text = '';
+      _conductorController.text = '';
       _settingsError = false;
       _alertsConfigured = null;
       _settingsMessage = 'Saved server settings cleared.';
@@ -2027,6 +2199,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
                 const SizedBox(height: 14),
+                TextField(
+                  controller: _conductorController,
+                  keyboardType: TextInputType.url,
+                  decoration: const InputDecoration(
+                    labelText: 'Conductor URL',
+                    hintText: 'https://…workers.dev',
+                    helperText:
+                        'Multi-server conductor (Cloudflare Worker). '
+                        'Leave empty for direct connection to the '
+                        'server URL above. When set, all cloud calls '
+                        'go through the conductor to the current '
+                        'leader.',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 14),
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
@@ -2061,7 +2249,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 Text(
                   'Effective server: '
-                  '${AppConfig.isConfigured ? AppConfig.apiBaseUrl : 'not configured'}',
+                  '${AppConfig.isConfigured ? AppConfig.effectiveApiBaseUrl : 'not configured'}',
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 11,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Conductor: '
+                  '${AppConfig.isConductorConfigured ? AppConfig.conductorUrl : 'not set up — direct connection'}',
                   style: const TextStyle(
                     color: Colors.white54,
                     fontSize: 11,
@@ -2154,7 +2351,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
           const Center(
             child: Text(
-              'NIGRAAN BROADCASTING STUDIO\nVersion 1.0.2',
+              'NIGRAAN BROADCASTING STUDIO\nVersion 1.0.3',
               textAlign: TextAlign.center,
               style: TextStyle(color: Colors.white38, fontSize: 11),
             ),
