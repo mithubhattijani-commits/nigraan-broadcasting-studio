@@ -46,10 +46,26 @@ class _GraphicsControlScreenState
 
       if (!mounted) return;
 
-      tickerController.text = data['ticker'] ?? '';
-      breakingController.text = data['breaking'] ?? '';
-      reporterController.text = data['reporter'] ?? '';
-      locationController.text = data['location'] ?? '';
+      // The server's `reporter` is EITHER the legacy name string
+      // OR the v1.0.1 reporter-settings object (audit 1.6):
+      // assigning the object to a String field throws and blanks
+      // the whole screen. Type-check first; from the object, use
+      // its `name` (and `location` when the top-level one is empty).
+      final reporter = data['reporter'];
+      final reporterName = reporter is String
+          ? reporter
+          : reporter is Map
+              ? (reporter['name']?.toString() ?? '')
+              : '';
+      final reporterLocation = reporter is Map
+          ? (reporter['location']?.toString() ?? '')
+          : '';
+      tickerController.text = data['ticker']?.toString() ?? '';
+      breakingController.text = data['breaking']?.toString() ?? '';
+      reporterController.text = reporterName;
+      final location = data['location']?.toString() ?? '';
+      locationController.text =
+          location.isNotEmpty ? location : reporterLocation;
 
       setState(() {
         loading = false;

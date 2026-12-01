@@ -22,6 +22,7 @@ import 'services/media_library_service.dart';
 import 'services/reporter_service.dart';
 import 'services/system_health_service.dart';
 import 'services/unity_ads_service.dart';
+import 'widgets/live_preview_box.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -306,6 +307,10 @@ class _MainNavigationState extends State<MainNavigation> {
         healthService: _healthService,
         graphicsService: _graphicsService,
         reporterService: _reporterService,
+        cloudMediaService: _cloudMediaService,
+        cloudSettings: _cloudSettings,
+        introCloudMediaId: _introCloudMediaId,
+        isVisible: selectedIndex == 0,
         cloudPlaylistCount: _cloudPlaylistIds.length,
         cloudSyncNote: _cloudSyncNote,
       ),
@@ -318,10 +323,11 @@ class _MainNavigationState extends State<MainNavigation> {
         graphicsService: _graphicsService,
         introCloudMediaId: _introCloudMediaId,
       ),
-      const MediaLibraryScreen(),
+      MediaLibraryScreen(cloudMediaService: _cloudMediaService),
       SettingsScreen(
         cloudSettings: _cloudSettings,
         graphicsService: _graphicsService,
+        broadcastService: _broadcastService,
         onCloudSettingsChanged: _applyCloudSettingsChanged,
       ),
     ];
@@ -569,6 +575,26 @@ class DashboardScreen extends StatefulWidget {
   /// Control screen, which opens the Reporter screen with it.
   final ReporterService? reporterService;
 
+  /// Media Library cloud service (v1.0.2) — passed to the Media
+  /// Library screen so its Cloud tab can list/delete server media.
+  final CloudMediaService? cloudMediaService;
+
+  /// Cloud settings (v1.0.2) — the dashboard records the token
+  /// role here: a successful write proves operator, a 403 proves
+  /// read-only.
+  final CloudSettings? cloudSettings;
+
+  /// Maps a local intro-video path to its cloud media id (the
+  /// intro has a cloud id only if that video was uploaded).
+  /// Passed through to the Breaking News screen opened from the
+  /// Dashboard tile, so it gets the same cloud services as the
+  /// tab-bar one.
+  final String? Function(String localPath)? introCloudMediaId;
+
+  /// Whether this tab is the visible one (v1.0.2): the status
+  /// poll and the live preview pause while another tab is open.
+  final bool isVisible;
+
   /// Items currently saved in the cloud playlist (display only).
   final int cloudPlaylistCount;
 
@@ -584,6 +610,10 @@ class DashboardScreen extends StatefulWidget {
     this.healthService,
     this.graphicsService,
     this.reporterService,
+    this.cloudMediaService,
+    this.cloudSettings,
+    this.introCloudMediaId,
+    this.isVisible = true,
     this.cloudPlaylistCount = 0,
     this.cloudSyncNote,
   });
@@ -592,14 +622,25 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen>
+    with WidgetsBindingObserver {
   Timer? _pollTimer;
+
+  /// Consecutive failed status polls (v1.0.2, audit 1.13): the
+  /// poll backs off after repeated failures instead of hammering
+  /// a dead server every 10 s forever.
+  int _consecutivePollFailures = 0;
 
   BroadcastDisplayState _displayState = BroadcastDisplayState.offline;
 
   /// True when the API reports `live` — shown as "Sending —
   /// Connection Unverified", never as Live Verified (see the enum).
   bool _apiSaysLive = false;
+
+  /// True when the API reports a breaking session is active
+  /// (v1.0.2 contract §10b): the Dashboard shows STOP BREAKING.
+  bool _breakingActive = false;
+  bool _stoppingBreaking = false;
 
   /// Detail under the state badge (server error text / reconnect note).
   String? _stateDetail;
@@ -608,10 +649,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   /// unlisted / private, default public.
   String _privacy = 'public';
 
+  /// The privacy that was actually SENT with the last GO LIVE
+  /// (audit 1.23) — the badge shows this, never the current
+  /// picker value, which the user may have changed since.
+  String _privacySent = 'public';
+
   /// The start response's privacy outcome, kept for the session.
   /// [_privacyMessage] is shown verbatim; a Private/Unlisted
   /// badge is shown ONLY when [_privacyApplied] is true — never
-  /// claim privacy was applied when it was not.
+  /// claim privacy was applied when it was not. Both are cleared
+  /// on stop and on a new start (audit 1.23).
   String? _privacyMessage;
   bool _privacyApplied = false;
 
@@ -620,8 +667,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
   bool _busy = false;
   bool _fetchingStatus = false;
 
-  /// From GET /api/broadcast/destinations (name + configured only —
-  /// stream keys and publishing URLs never leave the server).
+  /// From GET /api/broadcast/status `destinations` (v1.0.2
+  /// contract §2): per-destination `{id, state, bytesSent,
+  /// lastFrameAt, lastError}`. Older servers send only
+  /// `{name, configured}` — handled the same way, honestly.
   List<Map<String, dynamic>> _destinations = [];
 
   int _localVideoCount = 0;
@@ -630,16 +679,65 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadLocalCounts();
     _refreshAll();
-    _pollTimer = Timer.periodic(
-      AppConfig.statusRefreshInterval,
-      (_) => _refreshStatus(),
-    );
+    _schedulePoll(AppConfig.statusRefreshInterval);
+  }
+
+  @override
+  void didUpdateWidget(DashboardScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isVisible != widget.isVisible) {
+      // Tab changed: resume or pause the poll.
+      if (widget.isVisible) {
+        _refreshStatus();
+        _schedulePoll(AppConfig.statusRefreshInterval);
+      } else {
+        _pollTimer?.cancel();
+        _pollTimer = null;
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Audit 1.13: pause polling while backgrounded, resume on return.
+    if (state == AppLifecycleState.resumed) {
+      _consecutivePollFailures = 0;
+      _refreshStatus();
+      _schedulePoll(AppConfig.statusRefreshInterval);
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+    }
+  }
+
+  /// (Re)schedules the status poll. Backoff: after repeated
+  /// failures the interval grows 10 s → 20 s → 40 s → 60 s
+  /// (audit 1.13); a success resets it to 10 s.
+  void _schedulePoll(Duration interval) {
+    _pollTimer?.cancel();
+    if (!widget.isVisible) return;
+    _pollTimer = Timer(interval, () async {
+      await _refreshStatus();
+      if (!mounted) return;
+      final backoffSeconds = _consecutivePollFailures <= 0
+          ? AppConfig.statusRefreshInterval.inSeconds
+          : _consecutivePollFailures == 1
+              ? 20
+              : _consecutivePollFailures == 2
+                  ? 40
+                  : 60;
+      _schedulePoll(Duration(seconds: backoffSeconds));
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pollTimer?.cancel();
     super.dispose();
   }
@@ -721,8 +819,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final apiStatus = (status['status'] as String?) ?? 'offline';
       final destinations = status['destinations'];
       setState(() {
+        _consecutivePollFailures = 0;
         _displayState = _mapApiStatus(apiStatus);
         _apiSaysLive = apiStatus == 'live';
+        _breakingActive = status['breakingActive'] == true;
         _stateDetail = apiStatus == 'error'
             ? (status['lastError'] as String?) ?? 'Broadcast failed.'
             : null;
@@ -735,8 +835,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
     } catch (e) {
       // Network drop: keep the last known state, but say so honestly.
       // A broadcast that was running is now Reconnecting, not Offline.
+      // Audit 1.25: the Cloud card must stop saying "Connected" too.
       if (!mounted) return;
       setState(() {
+        _consecutivePollFailures++;
+        _serverReachable = false;
+        _healthError = friendlyCloudError(e);
         if (_displayState != BroadcastDisplayState.offline &&
             _displayState != BroadcastDisplayState.error) {
           _displayState = BroadcastDisplayState.reconnecting;
@@ -752,6 +856,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     switch (apiStatus) {
       case 'starting':
         return BroadcastDisplayState.starting;
+      case 'connecting':
+        // Audit 1.22: `connecting` is a real state — show it,
+        // never map it to OFFLINE.
+        return BroadcastDisplayState.connecting;
       case 'sending':
       case 'live':
         // API `live` = frames flowing into the tee muxer only.
@@ -817,16 +925,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _busy = true;
       _displayState = BroadcastDisplayState.connecting;
       _stateDetail = null;
+      // Audit 1.23: clear the previous start's privacy outcome —
+      // a new start must not show the old message.
+      _privacyMessage = null;
+      _privacyApplied = false;
     });
     try {
       final result = await service.start(privacy: _privacy);
       if (!mounted) return;
+      // A successful write proves the token is an operator token.
+      unawaited(widget.cloudSettings?.markOperator());
       setState(() {
         _busy = false;
         _displayState =
             _mapApiStatus((result['status'] as String?) ?? 'starting');
         // Privacy outcome (contract §4.6): show the server's
-        // message verbatim, kept for the session.
+        // message verbatim, kept for the session. The badge shows
+        // the privacy that was SENT, not the current picker value.
+        _privacySent = _privacy;
         _privacyMessage = result['privacyMessage'] as String?;
         _privacyApplied = result['privacyApplied'] == true;
       });
@@ -840,6 +956,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
       await _refreshStatus();
     } catch (e) {
       if (!mounted) return;
+      // A 403 proves the token is read-only (contract §8) — record
+      // it so Settings shows the role, and show the honest message.
+      if (e is CloudHttpException && e.statusCode == 403) {
+        unawaited(widget.cloudSettings?.markReadOnly());
+      }
       setState(() {
         _busy = false;
         _displayState = BroadcastDisplayState.error;
@@ -870,10 +991,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
     try {
       final result = await service.stop();
       if (!mounted) return;
+      unawaited(widget.cloudSettings?.markOperator());
       setState(() {
         _busy = false;
         _displayState =
             _mapApiStatus((result['status'] as String?) ?? 'offline');
+        // Audit 1.23: clear the privacy outcome on stop — it
+        // belonged to the finished broadcast.
+        _privacyMessage = null;
+        _privacyApplied = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -885,6 +1011,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
       await _refreshStatus();
     } catch (e) {
       if (!mounted) return;
+      if (e is CloudHttpException && e.statusCode == 403) {
+        unawaited(widget.cloudSettings?.markReadOnly());
+      }
       setState(() {
         _busy = false;
         _displayState = BroadcastDisplayState.error;
@@ -894,6 +1023,51 @@ class _DashboardScreenState extends State<DashboardScreen> {
         SnackBar(
           content: Text(
             'Could not stop broadcast: ${friendlyCloudError(e)}',
+          ),
+        ),
+      );
+    }
+  }
+
+  /// STOP BREAKING backstop (v1.0.2 contract §10b): the Dashboard
+  /// can stop a breaking session that has no other on-screen stop
+  /// — e.g. one stranded by popping the Breaking screen, or one
+  /// started from another device.
+  Future<void> _stopBreaking() async {
+    final service = widget.broadcastService;
+    if (service == null || _stoppingBreaking) return;
+    if (!AppConfig.isConfigured) {
+      _requireConfigured();
+      return;
+    }
+    setState(() => _stoppingBreaking = true);
+    try {
+      final result = await service.stopBreaking();
+      if (!mounted) return;
+      unawaited(widget.cloudSettings?.markOperator());
+      setState(() {
+        _stoppingBreaking = false;
+        _breakingActive = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            (result['message'] as String?) ??
+                'Breaking news stopped.',
+          ),
+        ),
+      );
+      await _refreshStatus();
+    } catch (e) {
+      if (!mounted) return;
+      if (e is CloudHttpException && e.statusCode == 403) {
+        unawaited(widget.cloudSettings?.markReadOnly());
+      }
+      setState(() => _stoppingBreaking = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Could not stop breaking news: ${friendlyCloudError(e)}',
           ),
         ),
       );
@@ -921,19 +1095,81 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Map<String, dynamic>? _destination(String name) {
+  Map<String, dynamic>? _destination(String id) {
     for (final destination in _destinations) {
-      if (destination['name'] == name) return destination;
+      final destId =
+          (destination['id'] ?? destination['name'])?.toString();
+      if (destId == id) return destination;
     }
     return null;
   }
 
-  String _destinationStatus(String name) {
-    final destination = _destination(name);
-    if (destination == null) return 'Not configured';
+  /// Per-destination presentation (v1.0.2 contract §2): a platform
+  /// is shown live ONLY when its state is `live`. A dead one shows
+  /// its last-error text. Older servers send only `configured` —
+  /// then the honest label is "Configured — status unknown",
+  /// never "Live".
+  ({String label, String? detail, Color color}) _destinationPresentation(
+    String id,
+  ) {
+    final destination = _destination(id);
+    if (destination == null) {
+      return (
+        label: 'Not configured',
+        detail: null,
+        color: Colors.white54,
+      );
+    }
+    final state = destination['state']?.toString();
+    final lastError = destination['lastError']?.toString();
+    if (state != null) {
+      switch (state) {
+        case 'live':
+          return (label: '✓ Live', detail: null, color: greenColor);
+        case 'dead':
+          return (
+            label: '✗ Dead',
+            detail: lastError,
+            color: redColor,
+          );
+        case 'recovering':
+          return (
+            label: '↻ Recovering',
+            detail: lastError,
+            color: Colors.orangeAccent,
+          );
+        default:
+          return (
+            label: 'Unknown',
+            detail: lastError,
+            color: Colors.orangeAccent,
+          );
+      }
+    }
     return destination['configured'] == true
-        ? 'Configured'
-        : 'Not configured';
+        ? (
+            label: 'Configured — status unknown',
+            detail: null,
+            color: Colors.orangeAccent,
+          )
+        : (
+            label: 'Not configured',
+            detail: null,
+            color: Colors.white54,
+          );
+  }
+
+  /// Destinations the server reports `dead` — the warning banner
+  /// under the monitor names each one with its last error.
+  List<({String id, String? error})> get _deadDestinations {
+    final dead = <({String id, String? error})>[];
+    for (final id in ['facebook', 'youtube']) {
+      final dest = _destination(id);
+      if (dest != null && dest['state']?.toString() == 'dead') {
+        dead.add((id: id, error: dest['lastError']?.toString()));
+      }
+    }
+    return dead;
   }
 
   @override
@@ -1040,30 +1276,52 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ],
                 ),
                 const SizedBox(height: 15),
-                Container(
+                // Real live preview (v1.0.2 contract §3): the
+                // current program-output snapshot from the server,
+                // refreshed ~5 s while this tab is visible. On
+                // error it shows the honest error, never the old
+                // static picture.
+                SizedBox(
                   width: double.infinity,
                   height: 155,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF05070C),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.live_tv, size: 48, color: Colors.white24),
-                      SizedBox(height: 10),
-                      Text('NIGRAAN TV',
-                          style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 3,
-                              color: Colors.white70)),
-                      SizedBox(height: 5),
-                      Text('BROADCAST PREVIEW',
-                          style: TextStyle(
-                              fontSize: 10, color: Colors.white38)),
-                    ],
+                  child: LivePreviewBox(
+                    service: widget.broadcastService,
+                    polling: widget.isVisible,
                   ),
                 ),
+                // Dead-destination warning (v1.0.2 contract §2):
+                // a platform the server reports `dead` is named
+                // here with its last error — never hidden.
+                if (_deadDestinations.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: redColor.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: redColor.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: _deadDestinations
+                          .map(
+                            (dead) => Text(
+                              '⚠ ${dead.id == 'facebook' ? 'Facebook' : 'YouTube'} '
+                              'is down'
+                              '${dead.error != null && dead.error!.isNotEmpty ? ' — ${dead.error}' : '.'}',
+                              style: const TextStyle(
+                                color: Colors.redAccent,
+                                fontSize: 11,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ),
+                ],
                 if (_stateDetail != null) ...[
                   const SizedBox(height: 10),
                   Text(
@@ -1083,7 +1341,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   const SizedBox(height: 10),
                   Row(
                     children: [
-                      if (_privacyApplied && _privacy != 'public')
+                      if (_privacyApplied && _privacySent != 'public')
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 8,
@@ -1094,7 +1352,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            _privacy.toUpperCase(),
+                            _privacySent.toUpperCase(),
                             style: const TextStyle(
                               color: Colors.amber,
                               fontWeight: FontWeight.bold,
@@ -1102,7 +1360,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             ),
                           ),
                         ),
-                      if (_privacyApplied && _privacy != 'public')
+                      if (_privacyApplied && _privacySent != 'public')
                         const SizedBox(width: 8),
                       Expanded(
                         child: Text(
@@ -1204,6 +1462,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                   ],
                 ),
+                // STOP BREAKING backstop (v1.0.2 contract §10b):
+                // shown whenever the server reports a breaking
+                // session, even one started elsewhere or stranded
+                // by popping the Breaking screen.
+                if (_breakingActive) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ActionButton(
+                      title: _stoppingBreaking
+                          ? 'STOPPING BREAKING…'
+                          : 'STOP BREAKING',
+                      icon: Icons.campaign,
+                      color: Colors.orange,
+                      onPressed:
+                          _stoppingBreaking ? null : _stopBreaking,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1218,7 +1495,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 child: platformCard(
                   'Facebook',
                   Icons.facebook,
-                  _destinationStatus('facebook'),
+                  _destinationPresentation('facebook'),
                   const Color(0xFF1877F2),
                 ),
               ),
@@ -1227,7 +1504,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 child: platformCard(
                   'YouTube',
                   Icons.smart_display,
-                  _destinationStatus('youtube'),
+                  _destinationPresentation('youtube'),
                   redColor,
                 ),
               ),
@@ -1323,6 +1600,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               selectBreakingVideo:
                                   widget.selectBreakingVideo!,
                               introVideoPath: widget.introVideoPath,
+                              broadcastService: widget.broadcastService,
+                              graphicsService: widget.graphicsService,
+                              introCloudMediaId:
+                                  widget.introCloudMediaId,
                             ),
                           ),
                         );
@@ -1337,7 +1618,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (_) => const MediaLibraryScreen(),
+                      builder: (_) => MediaLibraryScreen(
+                        cloudMediaService: widget.cloudMediaService,
+                      ),
                     ),
                   );
                 },
@@ -1374,7 +1657,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget platformCard(
-      String name, IconData icon, String status, Color color) {
+    String name,
+    IconData icon,
+    ({String label, String? detail, Color color}) status,
+    Color color,
+  ) {
     return StudioCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1383,8 +1670,26 @@ class _DashboardScreenState extends State<DashboardScreen> {
           const SizedBox(height: 10),
           Text(name, style: const TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 5),
-          Text(status,
-              style: const TextStyle(color: Colors.white54, fontSize: 11)),
+          Text(
+            status.label,
+            style: TextStyle(
+              color: status.color,
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          if (status.detail != null && status.detail!.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              status.detail!,
+              style: const TextStyle(
+                color: Colors.white54,
+                fontSize: 10,
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
         ],
       ),
     );
@@ -1453,12 +1758,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
 class SettingsScreen extends StatefulWidget {
   final CloudSettings cloudSettings;
   final GraphicsService graphicsService;
+  final BroadcastService? broadcastService;
   final Future<void> Function() onCloudSettingsChanged;
 
   const SettingsScreen({
     super.key,
     required this.cloudSettings,
     required this.graphicsService,
+    this.broadcastService,
     required this.onCloudSettingsChanged,
   });
 
@@ -1474,11 +1781,68 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _settingsMessage;
   bool _settingsError = false;
 
+  /// True once the saved settings have loaded and the fields are
+  /// filled from them (audit 1.5). The form is not shown — and
+  /// Save stays disabled — until then, so a fresh launch can never
+  /// show blanks that a Save would persist over the stored token.
+  bool _settingsLoaded = false;
+
+  /// Failure-alert status from GET /api/broadcast/status
+  /// `alertsConfigured` (v1.0.2 contract §4): read-only display.
+  /// Null = the server did not answer.
+  bool? _alertsConfigured;
+
   @override
   void initState() {
     super.initState();
-    _urlController.text = widget.cloudSettings.savedBaseUrl ?? '';
-    _tokenController.text = widget.cloudSettings.savedApiToken ?? '';
+    unawaited(_loadSettings());
+  }
+
+  Future<void> _loadSettings() async {
+    // Load FIRST, then fill the fields (audit 1.5).
+    await widget.cloudSettings.load();
+    if (!mounted) return;
+    setState(() {
+      _urlController.text = widget.cloudSettings.savedBaseUrl ?? '';
+      _tokenController.text = widget.cloudSettings.savedApiToken ?? '';
+      _settingsLoaded = true;
+    });
+    await _loadAlertStatus();
+  }
+
+  Future<void> _loadAlertStatus() async {
+    final service = widget.broadcastService;
+    if (service == null || !AppConfig.isConfigured) return;
+    try {
+      final status = await service.getStatus();
+      if (!mounted) return;
+      setState(() {
+        _alertsConfigured = status['alertsConfigured'] == true;
+      });
+    } catch (_) {
+      // Alerts status is display-only; a failed read leaves it
+      // unknown instead of breaking Settings.
+    }
+  }
+
+  String _roleLabel() {
+    switch (widget.cloudSettings.tokenRole) {
+      case 'operator':
+        return 'Operator (full control)';
+      case 'read-only':
+        return 'Read-only (can view status, cannot start/stop)';
+      default:
+        return 'Not yet confirmed — shown after the first '
+            'start/stop attempt';
+    }
+  }
+
+  String _alertsLabel() {
+    return switch (_alertsConfigured) {
+      true => 'On (configured on the server)',
+      false => 'Off (not configured on the server)',
+      null => 'Unknown (server did not answer)',
+    };
   }
 
   @override
@@ -1489,7 +1853,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _saveCloudSettings() async {
-    if (_savingSettings) return;
+    if (_savingSettings || !_settingsLoaded) return;
     setState(() {
       _savingSettings = true;
       _settingsMessage = null;
@@ -1502,13 +1866,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
       await widget.onCloudSettingsChanged();
       if (!mounted) return;
-      setState(() {
-        _savingSettings = false;
-        _settingsError = false;
-        _settingsMessage = AppConfig.isConfigured
-            ? 'Saved — connected to ${AppConfig.apiBaseUrl}.'
-            : 'Saved — no server URL set, using the build default.';
-      });
+      // Audit 1.19: "Saved — connected" must actually test the
+      // connection — call /health and report the real result.
+      if (!AppConfig.isConfigured) {
+        setState(() {
+          _savingSettings = false;
+          _settingsError = false;
+          _settingsMessage =
+              'Saved — no server URL set, using the build default.';
+        });
+        return;
+      }
+      try {
+        await widget.broadcastService?.getHealth();
+        if (!mounted) return;
+        unawaited(_loadAlertStatus());
+        setState(() {
+          _savingSettings = false;
+          _settingsError = false;
+          _settingsMessage =
+              'Saved — connected to ${AppConfig.apiBaseUrl}.';
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _savingSettings = false;
+          _settingsError = true;
+          _settingsMessage = 'Saved — but the server did not '
+              'answer: ${friendlyCloudError(e)} Check the URL and '
+              'token.';
+        });
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -1527,6 +1915,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _urlController.text = '';
       _tokenController.text = '';
       _settingsError = false;
+      _alertsConfigured = null;
       _settingsMessage = 'Saved server settings cleared.';
     });
   }
@@ -1582,6 +1971,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Audit 1.5: never show the form before the saved values have
+    // loaded — blank fields + Save used to delete the stored token.
+    if (!_settingsLoaded) {
+      return const Center(child: CircularProgressIndicator());
+    }
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -1619,8 +2013,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   decoration: const InputDecoration(
                     labelText: 'API Token',
                     helperText:
-                        'Shared test token. Individual login + '
-                        'short-lived credentials are a TODO.',
+                        'Stored securely on this device. Use the '
+                        'operator token for full control; a read-only '
+                        'token can only view status.',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -1628,8 +2023,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed:
-                        _savingSettings ? null : _saveCloudSettings,
+                    onPressed: (_savingSettings || !_settingsLoaded)
+                        ? null
+                        : _saveCloudSettings,
                     icon: const Icon(Icons.save),
                     label: Text(
                       _savingSettings ? 'Saving…' : 'Save Server Settings',
@@ -1659,6 +2055,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Text(
                   'Effective server: '
                   '${AppConfig.isConfigured ? AppConfig.apiBaseUrl : 'not configured'}',
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 11,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Token role: ${_roleLabel()}',
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 11,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Failure alerts: ${_alertsLabel()}',
                   style: const TextStyle(
                     color: Colors.white54,
                     fontSize: 11,
@@ -1708,7 +2120,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Admin, Editors and Reporters',
             onTap: () => _showNote(
               'Individual accounts and roles are not available yet — '
-              'TODO (single shared token for now).',
+              'TODO (operator + read-only tokens for now).',
             ),
           ),
           settingTile(
@@ -1717,7 +2129,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Account and access settings',
             onTap: () => _showNote(
               'Individual accounts and roles are not available yet — '
-              'TODO (single shared token for now).',
+              'TODO (operator + read-only tokens for now).',
             ),
           ),
           settingTile(
@@ -1735,7 +2147,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
           const Center(
             child: Text(
-              'NIGRAAN BROADCASTING STUDIO\nVersion 1.0.1',
+              'NIGRAAN BROADCASTING STUDIO\nVersion 1.0.2',
               textAlign: TextAlign.center,
               style: TextStyle(color: Colors.white38, fontSize: 11),
             ),

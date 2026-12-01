@@ -3,11 +3,31 @@
 Base URL (production): `https://stream.nigraantv.xyz`
 (local test: `http://127.0.0.1:3000`)
 
-All `/api/*` endpoints require the `Authorization: Bearer <API_TOKEN>`
-header. `GET /health` is public.
+All `/api/*` endpoints require an `Authorization: Bearer <token>`
+header. There are **two tokens** (v1.0.2, clean break from the old
+single token — see "Authentication" below):
+
+- `API_TOKEN_OPERATOR` — full control (start/stop, uploads, playlist,
+  graphics, deletes).
+- `API_TOKEN_READONLY` — GET-only: status, destinations, media list,
+  graphics read, preview, health. A read-only token on a mutating
+  route gets `403 { "success": false, "message": "Read-only token
+  cannot perform this action" }`.
+
+The old single `API_TOKEN` is **ignored** — it grants nothing. If
+you are migrating from v1.0.1, generate two new tokens and put them
+in the server `.env` as `API_TOKEN_OPERATOR` /
+`API_TOKEN_READONLY`; the app's Settings must be updated with the
+right token for its role (operator for control, read-only for
+monitoring). The server refuses to start without both tokens set.
+(The curl examples below write `<API_TOKEN>` as shorthand for
+whichever token the call needs — operator for mutations, either for
+GETs.)
+
+`GET /health` is public.
 
 Every response is JSON with a `success` boolean. Errors also return a
-`message` string. The API token and both publishing URLs (Facebook /
+`message` string. The API tokens and both publishing URLs (Facebook /
 YouTube, including their stream keys) never appear in any response,
 log line, or error message — the server scrubs them before storing or
 returning FFmpeg output.
@@ -19,11 +39,13 @@ returning FFmpeg output.
 - Uploads: 10 uploads / hour / IP on `POST /api/media/upload` and
   `POST /api/graphics/reporter/photo` (shared bucket).
   Exceeding it returns `429 { "success": false, "message": "Too many uploads, please try again later" }`.
-- `/health` is not rate-limited.
+- `/health` is rate-limited too (v1.0.2): 120 requests / min / IP.
+  Exceeding it returns `429` with the same body.
 - Tunable with env vars (see DEPLOY.md): `RATE_LIMIT_GENERAL_MAX` /
-  `RATE_LIMIT_GENERAL_WINDOW_MS` (defaults 600 / 15 min) and
+  `RATE_LIMIT_GENERAL_WINDOW_MS` (defaults 600 / 15 min),
   `RATE_LIMIT_UPLOAD_MAX` / `RATE_LIMIT_UPLOAD_WINDOW_MS` (defaults
-  10 / 1 hour).
+  10 / 1 hour), and `RATE_LIMIT_HEALTH_MAX` /
+  `RATE_LIMIT_HEALTH_WINDOW_MS` (defaults 120 / 1 min).
 
 ## Endpoints
 
@@ -36,8 +58,13 @@ curl https://stream.nigraantv.xyz/health
 Response `200`:
 
 ```json
-{ "success": true, "service": "Nigraan Cloud Engine", "status": "available" }
+{ "success": true, "service": "Nigraan Cloud Engine", "status": "available", "broadcastState": "live" }
 ```
+
+`broadcastState` is honest: `"live"` | `"sending"` | `"error"` |
+`"offline"`. It is `"error"` / `"offline"` when the broadcast is
+down even though the HTTP service itself is up — do not read
+`"status": "available"` as "the broadcast is fine".
 
 ### GET /api/media — list uploaded videos
 
@@ -57,11 +84,29 @@ Response `200`:
       "title": "First News",
       "fileName": "9f3a....mp4",
       "size": 1234567,
-      "uploadedAt": "2026-11-30T18:00:00.000Z"
+      "uploadedAt": "2026-11-30T18:00:00.000Z",
+      "durationSec": 120.5,
+      "width": 1280,
+      "height": 720,
+      "fps": 25,
+      "codec": "h264",
+      "hasAudio": true
     }
-  ]
+  ],
+  "storage": {
+    "usedBytes": 1234567,
+    "quotaBytes": 157286400000,
+    "freeBytes": 157285165433
+  }
 }
 ```
+
+`durationSec`, `width`, `height`, `fps`, `codec`, `hasAudio` are
+the ffprobe metadata stored at upload (v1.0.2); they are absent on
+media uploaded before v1.0.2. `storage` is the quota picture:
+`usedBytes` is the sum of the library sizes, `quotaBytes` is
+`MEDIA_QUOTA_MB` in bytes (default 150000 MB), `freeBytes` is the
+remaining quota headroom (quota − used, never negative).
 
 Media is addressed only by its server-generated `id`. There is no
 endpoint that serves files by path — a path can never be supplied by
@@ -92,7 +137,37 @@ Response `201`:
 ```
 
 Errors: `400` no file / unsupported extension / not a valid video,
-`401` missing or wrong token, `429` upload rate limit.
+`401` missing or wrong token, `403` read-only token, `413` quota or
+disk-full refusal (`{ "error": "quota_exceeded" | "disk_full" }`) or
+oversize upload (`{ "error": "upload_too_large" }`), `429` upload
+rate limit.
+
+Uploads are refused with `413` when: used storage is at or over 90%
+of the quota, the disk has under 5 GB free (`DISK_FREE_MIN_MB`,
+default 5120), or the single upload would exceed the quota. A
+refusal also fires a failure alert when alerts are configured (see
+Failure alerts below).
+
+### DELETE /api/media/:id — delete a video (operator only)
+
+Removes the file AND the library entry.
+
+```bash
+curl -X DELETE https://stream.nigraantv.xyz/api/media/<MEDIA_ID> \
+  -H "Authorization: Bearer <API_TOKEN_OPERATOR>"
+```
+
+Response `200`:
+
+```json
+{ "success": true, "message": "Media deleted.", "media": { "id": "..." } }
+```
+
+Errors: `404` unknown id, `409 { "success": false, "error":
+"in_playlist", "message": "Remove this video from the playlist
+before deleting it." }` when the media is in the active playlist
+(remove it from the playlist first, then delete), `401` missing or
+wrong token, `403` read-only token.
 
 ### GET /api/playlist — get the saved playlist
 
@@ -114,7 +189,8 @@ The playlist is an ordered array of media items, persisted in
 
 Body: `{ "mediaIds": ["<id>", "<id>", ...] }`. Order is exactly the
 order of the supplied IDs (duplicates are removed). Every ID must
-exist in the media library, otherwise `400`. Rejected with `409`
+exist in the media library, otherwise `400`. An empty array is
+rejected with `400` (`mediaIds must not be empty`). Rejected with `409`
 while a broadcast is running — stop the broadcast first.
 
 ```bash
@@ -162,8 +238,8 @@ that either platform is live — see the status table below):
     "facebook": { "applied": false, "reason": "not_supported_via_rtmp" }
   },
   "destinations": [
-    { "name": "facebook", "configured": true, "status": "connection_unverified" },
-    { "name": "youtube", "configured": true, "status": "connection_unverified" }
+    { "id": "facebook", "state": "unknown", "bytesSent": 0, "lastFrameAt": null, "lastError": null, "configured": true },
+    { "id": "youtube", "state": "unknown", "bytesSent": 0, "lastFrameAt": null, "lastError": null, "configured": true }
   ]
 }
 ```
@@ -194,8 +270,11 @@ YouTube Live Control Room and Facebook Live Producer before calling
 a stream live.
 
 Errors: `400` empty playlist / missing video file / destinations not
-configured / graphics font missing, `409` broadcast already running,
-`500` FFmpeg could not start.
+configured / graphics font missing, `403` read-only token, `409`
+broadcast already running, or broadcast already starting (`{
+"error": "starting" }` — a second concurrent start), `500` FFmpeg
+could not start. YouTube privacy calls time out after 10 s each;
+a privacy failure never blocks going live.
 
 ### GET /api/broadcast/status — broadcast status (honest)
 
@@ -215,11 +294,31 @@ Response `200`:
   "playlistCount": 2,
   "breakingActive": false,
   "destinations": [
-    { "name": "facebook", "configured": true },
-    { "name": "youtube", "configured": true }
-  ]
+    { "id": "facebook", "state": "live", "bytesSent": 12345678, "lastFrameAt": "2026-11-30T18:00:05.000Z", "lastError": null, "configured": true },
+    { "id": "youtube", "state": "live", "bytesSent": 12345678, "lastFrameAt": "2026-11-30T18:00:05.000Z", "lastError": null, "configured": true }
+  ],
+  "allDestinationsLive": true,
+  "alertsConfigured": false
 }
 ```
+
+Per-destination health (v1.0.2): each destination reports
+`{ id, state, bytesSent, lastFrameAt, lastError }` (`configured` is
+an extra). `state` is `"unknown"` (not yet proven) | `"live"`
+(bytes flowing) | `"recovering"` (FIFO errors, FFmpeg is retrying)
+| `"dead"` (gave up after 6 failed recoveries — detached, and an
+alert fired). `bytesSent` is the encoder's total muxed bytes while
+that destination was live (the tee sends the same bytes to each
+slave; there is no per-socket byte counter in FFmpeg's progress
+output), cumulative across detach/respawn. `allDestinationsLive`
+is true only when every configured destination is `"live"`.
+`alertsConfigured` is true when `ALERT_NTFY_TOPIC` or
+`ALERT_WEBHOOK_URL` is set.
+
+Top-level `live` means the encoder is running AND at least one
+destination is receiving. If every destination is dead the status
+reports `"error"` even while the encoder is still running — the
+stream is reaching nobody.
 
 `status` values:
 
@@ -263,6 +362,16 @@ stalls at **25 frames** (~1s of video) when the tee FIFOs fill. So:
   `\r`-separated, not `\n` — the server normalises them, so a
   stream that produces no `\n` output after startup (hanging
   destinations) still has its frames counted and still stalls out.
+- **Per-destination health (v1.0.2):** each tee slave is tracked
+  separately from FFmpeg's FIFO lines. A destination whose FIFO
+  reports open failures is `recovering`; after 6 failed recoveries
+  it is `dead`, an alert fires, and the encode is **respawned
+  without it** so its blocked FIFO stops throttling the healthy
+  destination — the healthy one keeps full frame rate and its
+  `bytesSent` keeps growing. A dead destination is retried every 5
+  minutes (respawn with all destinations); if it fails again it is
+  detached again. A `recovering` destination with no FIFO error for
+  30 s while frames advance is `live` again.
 - **60s watchdog (backstop):** if the status is still `starting` /
   `sending` 60s after the start, the broadcast fails with a timeout
   error. A slow encoder legitimately needs up to ~30s to reach 100
@@ -270,11 +379,16 @@ stalls at **25 frames** (~1s of video) when the tee FIFOs fill. So:
 - **Crash recovery:** if the server process is killed (SIGKILL /
   power loss), its FFmpeg child survives as an orphan and keeps
   streaming. On startup the server kills any FFmpeg whose command
-  line references this engine's playlist file, so a restart can never
-  produce duplicate streams. A restart never auto-resumes a
-  broadcast — the status after a reboot is always `offline`.
+  line references this engine's playlist file — BOTH the playlist
+  list and the breaking list — so a restart can never produce
+  duplicate streams. A restart **auto-resumes** a broadcast that was
+  live (v1.0.2): `data/broadcast-state.json` records `wasLive` +
+  playlist + current item + offset, and the engine resumes it at
+  that exact position (bounded retries with backoff, max 5, then
+  `error` + alert). An explicit API stop clears `wasLive`, so a
+  deliberate stop never auto-resumes.
 
-### GET /api/broadcast/destinations — configured destinations
+### GET /api/broadcast/destinations — per-destination health
 
 ```bash
 curl https://stream.nigraantv.xyz/api/broadcast/destinations \
@@ -287,14 +401,59 @@ Response `200`:
 {
   "success": true,
   "destinations": [
-    { "name": "facebook", "configured": true },
-    { "name": "youtube", "configured": false }
+    { "id": "facebook", "state": "live", "bytesSent": 12345678, "lastFrameAt": "...", "lastError": null, "configured": true },
+    { "id": "youtube", "state": "dead", "bytesSent": 12345678, "lastFrameAt": "...", "lastError": "Connection refused", "configured": true }
   ]
 }
 ```
 
-Only the name and whether each destination is configured are
-returned. Stream keys and publishing URLs are never returned.
+The same per-destination objects as in the status response (see
+above). Only the name, state, byte count, last-frame time and last
+error are returned. Stream keys and publishing URLs are never
+returned.
+
+### GET /api/broadcast/preview — live preview snapshot (v1.0.2)
+
+Returns a fresh JPEG snapshot of the current program. Operator OR
+read-only token.
+
+```bash
+curl https://stream.nigraantv.xyz/api/broadcast/preview \
+  -H "Authorization: Bearer <API_TOKEN>" \
+  --output preview.jpg
+```
+
+Response `200`: `image/jpeg` bytes, with `X-Preview-At` (ISO
+timestamp of the capture) and `X-Preview-State: live | idle`
+headers. While a broadcast is running the frame is taken at the
+current playlist/breaking position; while idle it is the first
+frame of the current playlist item. One frame on demand, cached
+5 s — no second encode runs. The frame is extracted from the
+source clip; the burned-in graphics (ticker, reporter plate, logo)
+are NOT composited into the preview.
+
+Response `503` when no frame can be produced (no playlist item):
+`{ "success": false, "error": "No preview frame available" }` —
+never a fake frame.
+
+### Failure alerts (v1.0.2)
+
+When `ALERT_NTFY_TOPIC` (ntfy.sh, no account) and/or
+`ALERT_WEBHOOK_URL` is set in the server `.env`, the server sends
+an alert `{ title, message, severity, at }` (JSON to the webhook;
+JSON body + `Title`/`Priority` headers to ntfy.sh) on:
+
+- broadcast `error` (FFmpeg exit, connect timeout, resume failure
+  after breaking),
+- stall detected (no new frames for 30 s),
+- destination `dead` (gave up after 6 failed recoveries),
+- disk-full / quota refusal (upload refused with 413),
+- auto-resume failure (retries exhausted).
+
+Rate-limited: max 1 alert per 5 min per kind (no spam).
+`GET /api/broadcast/status` reports `alertsConfigured` so the app
+can show whether alerts are on. No alert configuration lives in
+the app.
 
 ### GET /api/graphics — graphics settings
 
@@ -492,13 +651,19 @@ Response `200`:
 
 If nothing is running: `200 { "success": true, "message": "No active broadcast", "status": "offline" }`.
 
+If the broadcast is still starting (the YouTube privacy call is
+pending): `409 { "success": false, "error": "starting", "message":
+"Broadcast is starting — stop will be available once it is running"
+}` — the start is not cancelled; stop again once it is running.
+
 ### Breaking news — POST /api/breaking/start, POST /api/breaking/stop, GET /api/breaking/status
 
 Breaking news INTERRUPTS the running playlist loop: the current
 playlist FFmpeg is stopped, the breaking clip(s) play, then the
-playlist loop RESUMES automatically from the top (the exact resume
-position inside the playlist is NOT preserved). Breaking works ONLY
-while a broadcast is running. While breaking is active,
+playlist loop RESUMES automatically **at the exact interrupted
+position** (v1.0.2 — the v1.0.1 restart-from-the-top behaviour is
+superseded; the resume seeks into the clip with `-ss`). Breaking
+works ONLY while a broadcast is running. While breaking is active,
 `PUT /api/playlist` is rejected with `409`, `POST
 /api/broadcast/start` returns `409`, and `POST /api/broadcast/stop`
 stops breaking AND the broadcast (final status `offline`). The
@@ -541,10 +706,16 @@ Response `200`:
     "introMediaId": "INTRO_ID",
     "repeat": 2,
     "currentRepeat": 1,
-    "startedAt": "2026-12-01T08:30:00.000Z"
+    "startedAt": "2026-12-01T08:30:00.000Z",
+    "resumePosition": { "mediaId": "PLAYLIST_ID", "offsetSec": 12.5 }
   }
 }
 ```
+
+`currentRepeat` is computed from the actual repeat position (intro
++ clip durations vs elapsed time), not stuck at 1.
+`resumePosition` is the exact playlist item + offset the broadcast
+will resume at when breaking ends (null before any breaking run).
 
 Errors: `400` bad body (empty/unknown `mediaIds`, unknown
 `introMediaId`, `repeat` out of range, wrong types), `409` no
@@ -579,14 +750,17 @@ Idempotent: with nothing active it returns `200 { "success": true,
     "introMediaId": "INTRO_ID",
     "repeat": 2,
     "currentRepeat": 1,
-    "startedAt": "2026-12-01T08:30:00.000Z"
+    "startedAt": "2026-12-01T08:30:00.000Z",
+    "resumePosition": { "mediaId": "PLAYLIST_ID", "offsetSec": 12.5 }
   }
 }
 ```
 
 When idle: `"active": false, "status": "idle"` and `mediaIds: []`,
 `introMediaId: null`, `repeat: 1`, `currentRepeat: 0`,
-`startedAt: null`. `status` values: `"idle"` | `"playing"` only.
+`startedAt: null`, `resumePosition` is the last interruption point
+(or `null` when no breaking run has happened yet). `status`
+values: `"idle"` | `"playing"` only.
 
 ## Common errors
 
@@ -594,9 +768,12 @@ When idle: `"active": false, "status": "idle"` and `mediaIds: []`,
 |---|---|
 | `400` | Bad request (validation message in `message`) |
 | `401` | Missing or wrong Bearer token |
-| `409` | Conflict (broadcast running / playlist change during broadcast) |
+| `403` | Read-only token on a mutating route |
+| `409` | Conflict (broadcast running / playlist change during broadcast / media in playlist / broadcast starting) |
+| `413` | Quota or disk-full refusal, or oversize upload (see `error` field) |
 | `429` | Rate limit (see above) |
 | `500` | Server misconfiguration (e.g. FFmpeg could not start) |
+| `503` | Preview unavailable (no frame can be produced) |
 
 ## Phase 6 + 7 — implemented (Facebook + YouTube + graphics)
 
@@ -654,3 +831,59 @@ When idle: `"active": false, "status": "idle"` and `mediaIds: []`,
 - Server tests: `npm test` runs the plain-Node suites in `test/`
   (`reporter.test.js`, `breaking.test.js`, `privacy.test.js`) against
   disposable engine copies with a stub ffmpeg.
+
+## v1.0.2 — implemented (P0 fixes)
+
+- **Two tokens, clean break:** `API_TOKEN_OPERATOR` (full) +
+  `API_TOKEN_READONLY` (GET-only). The old single `API_TOKEN` is
+  ignored; the server refuses to start without both. Read-only
+  mutations get `403`. The server binds `127.0.0.1` by default
+  (`HOST` env) and `trust proxy` is `1` only when
+  `TRUST_PROXY=true`.
+- **Per-destination health:** `GET /api/broadcast/status` and `GET
+  /api/broadcast/destinations` return `{ id, state, bytesSent,
+  lastFrameAt, lastError }` per destination plus
+  `allDestinationsLive`; a dead destination is detached (encode
+  respawned without it) so the healthy one keeps full frame rate,
+  and retried every 5 minutes. Top-level `live` requires at least
+  one destination receiving.
+- **Live preview:** `GET /api/broadcast/preview` returns one fresh
+  JPEG (`image/jpeg`, `X-Preview-At`, `X-Preview-State: live |
+  idle`), cached 5 s; `503` JSON when no frame can be produced.
+- **Failure alerts:** ntfy.sh + optional generic webhook
+  (`ALERT_NTFY_TOPIC`, `ALERT_WEBHOOK_URL`), rate-limited to 1 per
+  5 min per kind; `alertsConfigured` in the status response.
+- **Auto-resume:** `data/broadcast-state.json` persists `wasLive` +
+  playlist + item + offset; a crash/reboot resumes the broadcast
+  at that exact position (max 5 attempts with backoff, then `error`
+  + alert). `/health` gains honest `broadcastState` and is
+  rate-limited. `uncaughtException` / `unhandledRejection` handlers
+  + `server.on('error')` added.
+- **Media delete + quota:** `DELETE /api/media/:id` (operator only,
+  `409 {error:"in_playlist"}`); `MEDIA_QUOTA_MB` (default 150000);
+  `GET /api/media` gains `storage: { usedBytes, quotaBytes,
+  freeBytes }`; uploads refused with `413` at ≥90% quota, < 5 GB
+  disk free, or over-quota; oversize uploads are `413`, not `400`.
+  Corrupt `media.json` / `playlist.json` logs loudly and recovers
+  from / preserves a `.bak`, never silently resets to empty.
+- **Exact breaking resume:** the playlist resumes at the exact item
+  + offset (`-ss` seek) after breaking; `GET /api/breaking/status`
+  gains `resumePosition`; `currentRepeat` is computed from the
+  actual repeat position.
+- **Normalisation:** ffprobe metadata (`durationSec`, `width`,
+  `height`, `fps`, `codec`, `hasAudio`) stored at upload and exposed
+  by `GET /api/media`; every clip is normalised to 1280×720 / 25 fps
+  / yuv420p / AAC stereo inside the single encode. Reporter plate
+  height uses the frame height (42/720 of `frameH`); the frame-size
+  probe is cached per file.
+- **Race / hygiene fixes:** double-start race closed with a
+  `starting` flag (stop during starting → `409
+  {error:"starting"}`); the orphan sweep matches BOTH the playlist
+  and breaking list files; `PUT /api/playlist` rejects an empty
+  array; `stderrBuffer` is capped; stale `*.tmp` files are swept on
+  startup; the dead `zod` dependency is removed.
+- Server tests: `npm test` now also runs `test/v102.test.js`
+  (double-start race, per-destination detach, media delete + quota
+  + 413, exact resume, auth matrix, orphan sweep, normalisation,
+  auto-resume, alerts, honest `/health`, preview, corrupt JSON
+  recovery).

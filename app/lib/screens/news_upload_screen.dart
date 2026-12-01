@@ -5,9 +5,11 @@ import 'package:file_picker/file_picker.dart';
 import '../config/app_config.dart';
 import '../models/news_video.dart';
 import '../services/api_client.dart';
+import '../services/cloud_error.dart';
 import '../services/cloud_media_service.dart';
 import '../services/cloud_settings.dart';
 import '../services/media_library_service.dart';
+import '../services/multipart_upload.dart';
 
 class NewsUploadScreen extends StatefulWidget {
   const NewsUploadScreen({super.key});
@@ -43,6 +45,13 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
   bool saving = false;
   bool _uploadingCloud = false;
   String _cloudProgress = '';
+
+  /// Byte progress for the file currently uploading (v1.0.2,
+  /// audit 1.48) + the in-flight send, so Cancel can abort it.
+  int _uploadSentBytes = 0;
+  int _uploadTotalBytes = 0;
+  MultipartUpload? _currentUpload;
+  bool _cancelRequested = false;
 
   @override
   void initState() {
@@ -111,35 +120,57 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
 
     // 2. Cloud upload alongside it (POST /api/media/upload). The
     // server-generated media id is stored on the local record so the
-    // cloud playlist can reference it later.
+    // cloud playlist can reference it later. Each file gets the
+    // 10 min per-upload timeout with byte progress + a Cancel
+    // button (v1.0.2, audit 1.4/1.48) — never the 30 s cap.
     var uploaded = 0;
     var failed = 0;
+    var cancelled = false;
     String? firstFailure;
     final cloud = _cloudMedia;
     if (cloud != null && AppConfig.isConfigured) {
+      _cancelRequested = false;
       setState(() {
         _uploadingCloud = true;
         _cloudProgress = 'Uploading to cloud 1/${selectedVideos.length}…';
       });
       for (var i = 0; i < selectedVideos.length; i++) {
         final video = selectedVideos[i];
-        if (!mounted) return;
+        if (!mounted || _cancelRequested) break;
         setState(() {
           _cloudProgress =
               'Uploading to cloud ${i + 1}/${selectedVideos.length}…';
+          _uploadSentBytes = 0;
+          _uploadTotalBytes = video.fileSize;
         });
+        final upload = MultipartUpload();
+        _currentUpload = upload;
         try {
           final mediaId = await cloud.uploadVideo(
             File(video.filePath),
             title: video.title,
+            upload: upload,
+            onProgress: (sent, total) {
+              if (!mounted) return;
+              setState(() {
+                _uploadSentBytes = sent;
+                _uploadTotalBytes = total;
+              });
+            },
           );
           await service.updateVideo(
             video.copyWith(cloudMediaId: mediaId),
           );
           uploaded++;
         } catch (e) {
+          if (_cancelRequested) {
+            cancelled = true;
+            break;
+          }
           failed++;
-          firstFailure ??= e.toString();
+          firstFailure ??= friendlyCloudError(e);
+        } finally {
+          if (_currentUpload == upload) _currentUpload = null;
         }
       }
       if (mounted) {
@@ -156,10 +187,12 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
 
     final cloudPart = cloud == null || !AppConfig.isConfigured
         ? 'Saved on this device only — cloud server not configured.'
-        : failed == 0
-            ? 'Cloud: $uploaded uploaded.'
-            : 'Cloud: $uploaded uploaded, $failed failed'
-                '${firstFailure != null ? ' ($firstFailure)' : '.'}';
+        : cancelled
+            ? 'Cloud upload cancelled ($uploaded uploaded).'
+            : failed == 0
+                ? 'Cloud: $uploaded uploaded.'
+                : 'Cloud: $uploaded uploaded, $failed failed'
+                    '${firstFailure != null ? ' ($firstFailure)' : '.'}';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text('News videos saved successfully. $cloudPart'),
@@ -169,6 +202,20 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
 
     Navigator.pop(context, true);
   }
+
+  /// Cancels the in-flight cloud upload (v1.0.2, audit 1.48).
+  /// The current file fails as cancelled; the remaining files are
+  /// not started. The local save already happened — nothing is lost.
+  void _cancelCloudUpload() {
+    _cancelRequested = true;
+    _currentUpload?.cancel();
+    setState(() {
+      _cloudProgress = 'Cancelling upload…';
+    });
+  }
+
+  static String _formatMb(int bytes) =>
+      '${(bytes / 1048576).toStringAsFixed(1)} MB';
 
   @override
   Widget build(BuildContext context) {
@@ -200,6 +247,42 @@ class _NewsUploadScreenState extends State<NewsUploadScreen> {
                 }
               },
             ),
+            if (_uploadingCloud) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '$_cloudProgress'
+                          '${_uploadTotalBytes > 0 ? ' — ${((_uploadSentBytes / _uploadTotalBytes) * 100).round()}% (${_formatMb(_uploadSentBytes)} of ${_formatMb(_uploadTotalBytes)})' : ''}',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        LinearProgressIndicator(
+                          value: _uploadTotalBytes > 0
+                              ? (_uploadSentBytes / _uploadTotalBytes)
+                                  .clamp(0.0, 1.0)
+                              : null,
+                          backgroundColor: const Color(0xFF263449),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  OutlinedButton.icon(
+                    onPressed: _cancelCloudUpload,
+                    icon: const Icon(Icons.close, size: 18),
+                    label: const Text('Cancel'),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 18),
             SizedBox(
               width: double.infinity,

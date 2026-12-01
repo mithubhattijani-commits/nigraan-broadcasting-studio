@@ -2,7 +2,7 @@ name: nigraan_broadcasting_studio
 description: Nigraan TV Professional Cloud Broadcasting Studio
 publish_to: 'none'
 
-version: 1.0.1+2
+version: 1.0.2+3
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -21,6 +21,10 @@ dependencies:
   path_provider: ^2.1.6
   crypto: ^3.0.0
   shared_preferences: ^2.3.2
+  # API token storage (v1.0.2): flutter_secure_storage (Keystore /
+  # Keychain), never plaintext SharedPreferences. The old prefs token
+  # is migrated once on first launch and the plaintext copy deleted.
+  flutter_secure_storage: ^9.2.4
   # Unity Ads (production revenue ads — same plugin + pattern as Doner,
   # which uses ^0.5.0; ^0.6.0 is the latest on pub.dev, same public API:
   # UnityAds.init/load/showVideoAd + UnityBannerAd, Unity Ads SDK 4.21.0).
@@ -36,6 +40,10 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
+  # Launcher icon (v1.0.2): generates the Android mipmap icons from
+  # assets/app_icon.png (the user's Nigraan TV LIVE logo, 1024×1024).
+  # Run: flutter pub run flutter_launcher_icons
+  flutter_launcher_icons: ^0.14.4
   # Test-only: fake video platform for engine tests.
   video_player_platform_interface: ^6.9.0
   # Native splash screen (user's portrait poster on app launch).
@@ -43,3 +51,16 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+  assets:
+    - assets/app_icon.png
+
+# Launcher icon (v1.0.2): the user's Nigraan TV LIVE logo as the
+# Android launcher icon. Adaptive background is the app's dark
+# background (#090D16) so the image's black corners blend in.
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/app_icon.png"
+  adaptive_icon_background: "#090D16"
+  adaptive_icon_foreground: "assets/app_icon.png"

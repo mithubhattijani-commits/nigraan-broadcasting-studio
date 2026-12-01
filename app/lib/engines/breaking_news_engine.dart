@@ -42,12 +42,54 @@ class BreakingNewsEngine extends ChangeNotifier {
   /// status-refresh interval). Injectable so tests can shrink it.
   final Duration cloudPollInterval;
 
+  /// Cloud breaking poll limits (v1.0.2, audit 1.14): the poll
+  /// never runs forever. After [maxConsecutivePollFailures]
+  /// failures in a row (with backoff), or [maxPollAttempts] polls
+  /// with the server still reporting active, the loop stops and
+  /// [_error] tells the operator to stop breaking from the
+  /// Dashboard — the server session may still be live. Both caps
+  /// are injectable so tests can shrink them; production uses 6
+  /// failures / 180 polls.
+  final int maxConsecutivePollFailures;
+  final int maxPollAttempts;
+
+  int _consecutivePollFailures = 0;
+  int _pollAttempts = 0;
+
+  /// Resume point the server reports after a stop (v1.0.2
+  /// contract §7): `{mediaId, offsetSec}` — where the playlist
+  /// resumes. Null when the server has not reported one.
+  ({String mediaId, int offsetSec})? _resumePosition;
+
+  ({String mediaId, int offsetSec})? get resumePosition =>
+      _resumePosition;
+
+  /// "Resumes at <title> 1:23" for the Breaking screen, from
+  /// [resumePosition]. Null when no resume point is known.
+  String? get resumeLabel {
+    final resume = _resumePosition;
+    if (resume == null) return null;
+    var title = resume.mediaId;
+    for (final video in playlistEngine.queue) {
+      if (video.cloudMediaId == resume.mediaId) {
+        title = video.title;
+        break;
+      }
+    }
+    final minutes = resume.offsetSec ~/ 60;
+    final seconds = resume.offsetSec % 60;
+    return 'Resumes at $title '
+        '$minutes:${seconds.toString().padLeft(2, '0')}';
+  }
+
   BreakingNewsEngine({
     required this.playlistEngine,
     this.broadcastService,
     this.graphicsService,
     this.introCloudMediaId,
     this.cloudPollInterval = const Duration(seconds: 10),
+    this.maxConsecutivePollFailures = 6,
+    this.maxPollAttempts = 180,
   });
 
   /// Exact refusal string (contract §3.6) when cloud mode is
@@ -278,25 +320,74 @@ class BreakingNewsEngine extends ChangeNotifier {
 
   /// Polls GET /api/breaking/status every [cloudPollInterval]
   /// until `active == false`, then completes the session. A
-  /// transient poll failure is ignored (the next poll retries);
-  /// the loop also ends when the session is finished elsewhere
-  /// or the engine is disposed.
+  /// transient poll failure backs off (1x, 2x, 4x … capped at 60 s)
+  /// and after [maxConsecutivePollFailures] failures in a row the
+  /// loop STOPS and surfaces an error instead of polling forever
+  /// (audit 1.14) — the session may still be live on the server,
+  /// and the Dashboard STOP BREAKING button is the backstop.
+  /// Likewise the loop gives up after [maxPollAttempts] polls with
+  /// the server still reporting active. The loop also ends when
+  /// the session is finished elsewhere or the engine is disposed.
   Future<void> _pollCloudBreaking() async {
+    _consecutivePollFailures = 0;
+    _pollAttempts = 0;
+    var delay = cloudPollInterval;
     while (!_disposed && _cloudActive) {
-      await Future.delayed(cloudPollInterval);
+      await Future.delayed(delay);
       if (_disposed || !_cloudActive) return;
+      _pollAttempts++;
       try {
         final data = await broadcastService!.getBreakingStatus();
+        _consecutivePollFailures = 0;
+        delay = cloudPollInterval;
         final breaking = data['breaking'];
         final active = breaking is Map
             ? breaking['active'] == true
             : data['active'] == true;
+        if (breaking is Map) _captureResumePosition(breaking);
         if (!active) {
           await finishBreakingNews();
           return;
         }
+        if (_pollAttempts >= maxPollAttempts) {
+          _error = 'Breaking news is still playing on the server '
+              'after $_pollAttempts checks — stop it from the '
+              'Dashboard.';
+          _notify();
+          return;
+        }
       } catch (_) {
-        // Transient — keep polling.
+        _consecutivePollFailures++;
+        if (_consecutivePollFailures >= maxConsecutivePollFailures) {
+          _error = 'Lost contact with the server while breaking news '
+              'was playing — it may still be live on the stream. '
+              'Stop it from the Dashboard.';
+          _notify();
+          return;
+        }
+        // Back off: 1x, 2x, 4x … capped at 60 s. Milliseconds, so
+        // a sub-second test interval still backs off instead of
+        // collapsing to a zero delay.
+        final backoffMs = cloudPollInterval.inMilliseconds *
+            (1 << (_consecutivePollFailures - 1));
+        delay = Duration(
+          milliseconds: backoffMs > 60000 ? 60000 : backoffMs,
+        );
+      }
+    }
+  }
+
+  /// Reads `resumePosition: {mediaId, offsetSec}` out of a
+  /// breaking-status payload (v1.0.2 contract §7). Absent on older
+  /// servers — then the resume point simply stays unknown.
+  void _captureResumePosition(Map<dynamic, dynamic> data) {
+    final resume = data['resumePosition'];
+    if (resume is Map) {
+      final mediaId = resume['mediaId']?.toString();
+      final offset =
+          resume['offsetSec'] is num ? (resume['offsetSec'] as num).toInt() : null;
+      if (mediaId != null && mediaId.isNotEmpty && offset != null) {
+        _resumePosition = (mediaId: mediaId, offsetSec: offset);
       }
     }
   }
@@ -415,14 +506,24 @@ class BreakingNewsEngine extends ChangeNotifier {
   // Stop breaking news and resume normal playlist. In cloud mode
   // this POSTs /api/breaking/stop first; a failed stop still
   // restores the local playlist (never leave it paused because
-  // the server call failed) and surfaces the error.
+  // the server call failed) and surfaces the error. After a
+  // successful stop the breaking status is read once for the
+  // resume point (contract §7) — best-effort, never fatal.
+  //
+  // No `_disposed` guard here on purpose: dispose() calls this
+  // when the screen is popped, and the restore must still run.
   Future<void> finishBreakingNews() async {
-    if (_disposed) return;
-
     if (_cloudActive) {
       _cloudActive = false;
       try {
         await broadcastService!.stopBreaking();
+        try {
+          final data = await broadcastService!.getBreakingStatus();
+          final breaking = data['breaking'];
+          if (breaking is Map) _captureResumePosition(breaking);
+        } catch (_) {
+          // Resume point is best-effort — the stop already happened.
+        }
       } catch (e) {
         _error = 'Breaking news failed: ${friendlyCloudError(e)}';
       }
@@ -437,7 +538,11 @@ class BreakingNewsEngine extends ChangeNotifier {
   }
 
   Future<void> _restoreNormalPlaylist() async {
-    if (_disposed || _isRestoring) return;
+    // No `_disposed` guard here on purpose (see finishBreakingNews):
+    // the restore must still run when the engine was disposed by a
+    // pop. `_notify` is already dispose-guarded, and the playlist
+    // engine outlives this engine.
+    if (_isRestoring) return;
 
     // Guard against concurrent restores (e.g. Stop pressed while a
     // sequence is mid-flight) — a restore already in progress finishes
@@ -493,12 +598,20 @@ class BreakingNewsEngine extends ChangeNotifier {
 
     if (old != null) {
       old.removeListener(_handleVideoUpdate);
-      await old.dispose();
+      await _safeDispose(old);
     }
   }
 
   @override
   void dispose() {
+    // Popping the screen must NOT strand a live breaking session
+    // (audit 1.2): stop the cloud session and restore the playlist
+    // even though the screen is going away. Fire-and-forget —
+    // dispose cannot await — and it runs BEFORE `_disposed` is
+    // set, so finishBreakingNews + the restore still run.
+    if (_cloudActive || isActive) {
+      unawaited(finishBreakingNews());
+    }
     _disposed = true;
 
     final old = _breakingController;
@@ -506,7 +619,8 @@ class BreakingNewsEngine extends ChangeNotifier {
 
     if (old != null) {
       old.removeListener(_handleVideoUpdate);
-      old.dispose();
+      // Tolerates a concurrent stop disposing the same controller.
+      unawaited(_safeDispose(old));
     }
 
     super.dispose();

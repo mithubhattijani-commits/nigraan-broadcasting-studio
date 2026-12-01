@@ -20,24 +20,39 @@ const {
   PHOTO_PATH
 } = require('./graphics_engine');
 const { applyYouTubePrivacy } = require('./youtube_privacy');
+const { sendAlert, alertsConfigured } = require('./alerts');
 
 dotenv.config();
 
 const app = express();
 
-// Behind nginx (see DEPLOY.md) — trust the first proxy only, so req.ip is
-// the real client IP for rate limiting. Never raise this above 1.
-app.set('trust proxy', 1);
+// Behind nginx (see DEPLOY.md) — trust the first proxy ONLY when the
+// operator explicitly says so (TRUST_PROXY=true). Otherwise a direct
+// client could spoof X-Forwarded-For and rotate its apparent IP,
+// defeating both rate limiters (audit 1.15).
+app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
 
 app.use(helmet());
 app.use(express.json({ limit: '1mb' }));
 
 const PORT = Number(process.env.PORT || 3000);
-const API_TOKEN = process.env.API_TOKEN;
+// Bind localhost by default (audit 1.15); override with HOST only
+// when the operator deliberately exposes the API another way.
+const HOST = process.env.HOST || '127.0.0.1';
+// Two tokens, clean break (v1.0.2 contract §8): API_TOKEN_OPERATOR
+// (full control) and API_TOKEN_READONLY (GET-only). The old single
+// API_TOKEN is IGNORED — it grants nothing. The server refuses to
+// start without both tokens set (fail fast).
+const API_TOKEN_OPERATOR = process.env.API_TOKEN_OPERATOR;
+const API_TOKEN_READONLY = process.env.API_TOKEN_READONLY;
 const FACEBOOK_RTMPS_URL = process.env.FACEBOOK_RTMPS_URL;
 const YOUTUBE_RTMPS_URL = process.env.YOUTUBE_RTMPS_URL;
 const FFMPEG_PATH = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE_PATH = process.env.FFPROBE_PATH || 'ffprobe';
+// ffmpeg used for the one-frame preview capture (defaults to the
+// same binary as the broadcast; tests point it at the real ffmpeg
+// while the broadcast runs against the stub).
+const PREVIEW_FFMPEG_PATH = process.env.PREVIEW_FFMPEG_PATH || FFMPEG_PATH;
 // Privacy tokens (§4.5). All optional; the YouTube three enable
 // privacy control, the Facebook two are stored, not used, in v1.0.1.
 const YOUTUBE_OAUTH_CLIENT_ID = process.env.YOUTUBE_OAUTH_CLIENT_ID;
@@ -45,6 +60,31 @@ const YOUTUBE_OAUTH_CLIENT_SECRET = process.env.YOUTUBE_OAUTH_CLIENT_SECRET;
 const YOUTUBE_OAUTH_REFRESH_TOKEN = process.env.YOUTUBE_OAUTH_REFRESH_TOKEN;
 const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID;
 const FACEBOOK_PAGE_ACCESS_TOKEN = process.env.FACEBOOK_PAGE_ACCESS_TOKEN;
+// Media quota (§6): MEDIA_QUOTA_MB, default 150000 (≈150 GB, leaving
+// headroom on the 200 GB disk). Single-upload cap, default 2 GB.
+const MEDIA_QUOTA_MB = Number(process.env.MEDIA_QUOTA_MB || 150000);
+const MEDIA_QUOTA_BYTES = Math.floor(MEDIA_QUOTA_MB * 1024 * 1024);
+const MEDIA_MAX_UPLOAD_BYTES = Number(
+  process.env.MEDIA_MAX_UPLOAD_BYTES || 2 * 1024 * 1024 * 1024
+);
+const DISK_FREE_MIN_BYTES = Number(process.env.DISK_FREE_MIN_MB || 5120) * 1024 * 1024;
+// Per-destination health (§2): a destination is declared dead after
+// this many failed FIFO recoveries (default 6 ≈ 30 s at the 5 s
+// recovery wait), and a dead destination is retried this often.
+const DEST_MAX_FAILURES = Number(process.env.DEST_MAX_FAILURES || 6);
+const DEST_RECOVERY_QUIET_MS = Number(
+  process.env.DEST_RECOVERY_QUIET_MS || 30000
+);
+const DEST_REATTACH_MS = Number(
+  process.env.DEST_REATTACH_MS || 5 * 60 * 1000
+);
+// Auto-resume (§5): bounded retries with backoff after a crash.
+const AUTO_RESUME_MAX_ATTEMPTS = Number(
+  process.env.AUTO_RESUME_MAX_ATTEMPTS || 5
+);
+const AUTO_RESUME_BACKOFF_MS = Number(
+  process.env.AUTO_RESUME_BACKOFF_MS || 5000
+);
 
 // Rate limits (overridable via env for testing).
 const GENERAL_LIMIT_WINDOW_MS = Number(
@@ -64,6 +104,7 @@ const DATA_DIR = path.join(__dirname, 'data');
 const VIDEO_DIR = path.join(DATA_DIR, 'videos');
 const MEDIA_FILE = path.join(DATA_DIR, 'media.json');
 const PLAYLIST_FILE = path.join(DATA_DIR, 'playlist.json');
+const BROADCAST_STATE_FILE = path.join(DATA_DIR, 'broadcast-state.json');
 const FFMPEG_LIST = path.join(DATA_DIR, 'ffmpeg-playlist.txt');
 const FFMPEG_BREAKING_LIST = path.join(DATA_DIR, 'ffmpeg-breaking.txt');
 
@@ -73,12 +114,18 @@ fs.mkdirSync(VIDEO_DIR, { recursive: true });
 // defaults — created at startup so the API and FFmpeg always have them.
 ensureGraphicsFiles();
 
-if (!API_TOKEN || API_TOKEN.length < 32) {
-  throw new Error('Set a strong API_TOKEN in .env');
+if (
+  !API_TOKEN_OPERATOR || API_TOKEN_OPERATOR.length < 32 ||
+  !API_TOKEN_READONLY || API_TOKEN_READONLY.length < 32
+) {
+  throw new Error(
+    'Set API_TOKEN_OPERATOR and API_TOKEN_READONLY (each at least ' +
+    '32 characters) in .env — the old single API_TOKEN is ignored'
+  );
 }
 
 // ---------------------------------------------------------------------------
-// Secret scrubbing — API_TOKEN and both publishing URLs must never appear
+// Secret scrubbing — both API tokens and both publishing URLs must never appear
 // in any API response, log line, or error message. FFmpeg stderr can echo
 // a publishing URL on connection failures, so every line is scrubbed
 // before storage. The full URL, its hostname, and the stream key (last
@@ -103,7 +150,9 @@ function scrubUrlSecrets(out, url) {
 
 function scrubSecrets(text) {
   let out = String(text == null ? '' : text);
-  if (API_TOKEN) out = out.split(API_TOKEN).join('[REDACTED]');
+  for (const value of [API_TOKEN_OPERATOR, API_TOKEN_READONLY]) {
+    if (value) out = out.split(value).join('[REDACTED]');
+  }
   // The five privacy tokens (§4.5) are secrets too — a refresh token
   // or Page token in an FFmpeg log or error response is a leak.
   for (const value of [
@@ -122,16 +171,44 @@ function scrubSecrets(text) {
   return out;
 }
 
+// Read JSON, loudly. A corrupt media.json / playlist.json is NEVER
+// silently reset to empty (audit 1.39): the failure is logged, the
+// previous good copy is recovered from `<file>.bak` when it parses,
+// and the corrupt bytes are kept as `<file>.bak` when no good backup
+// exists — so a half-written file can never silently wipe the library.
 function readJson(file, fallback) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') {
+      console.error(
+        `[startup] WARNING: could not read ${file}: ${error.message} — ` +
+        'keeping a .bak copy; attempting recovery from the last good copy'
+      );
+      try {
+        const recovered = JSON.parse(
+          fs.readFileSync(`${file}.bak`, 'utf8')
+        );
+        console.error(`[startup] Recovered ${file} from ${file}.bak`);
+        return recovered;
+      } catch {}
+      try {
+        fs.copyFileSync(file, `${file}.bak`);
+        console.error(`[startup] Corrupt ${file} preserved as ${file}.bak`);
+      } catch {}
+    }
     return fallback;
   }
 }
 
 function writeJson(file, data) {
   const tempFile = `${file}.tmp`;
+
+  // Keep the previous good copy as .bak before replacing, so a
+  // corrupt write can be recovered on the next start (see readJson).
+  try {
+    if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`);
+  } catch {}
 
   fs.writeFileSync(
     tempFile,
@@ -144,6 +221,235 @@ function writeJson(file, data) {
 
 let mediaLibrary = readJson(MEDIA_FILE, []);
 let playlist = readJson(PLAYLIST_FILE, []);
+
+// ---------------------------------------------------------------------------
+// Persistent broadcast state (§5) + exact-position tracking (§7).
+// data/broadcast-state.json: { wasLive, playlist, currentItemId,
+// offsetSec, startedAt, privacy, updatedAt }. `wasLive` is set true
+// on start and false ONLY by an explicit API stop — a crash, a
+// SIGKILL or a reboot leaves it true, so the next process start
+// auto-resumes the broadcast. The playlist is stored as media IDs.
+// `privacy` is stored too (extra field, not in the contract shape)
+// so an auto-resume keeps the privacy the operator chose.
+// ---------------------------------------------------------------------------
+let broadcastState = readJson(BROADCAST_STATE_FILE, {
+  wasLive: false,
+  playlist: [],
+  currentItemId: null,
+  offsetSec: 0,
+  startedAt: null,
+  privacy: 'public',
+  updatedAt: null
+});
+
+function saveBroadcastState(patch) {
+  broadcastState = {
+    ...broadcastState,
+    ...patch,
+    updatedAt: new Date().toISOString()
+  };
+  try {
+    writeJson(BROADCAST_STATE_FILE, broadcastState);
+  } catch (error) {
+    console.error(
+      `[broadcast-state] could not persist state: ${error.message}`
+    );
+  }
+}
+
+// Playlist position tracking (§7). The playlist loop is a virtual
+// timeline: position = baseOffset + wall-clock time since the current
+// playlist child spawned, modulo the playlist total duration.
+// During breaking the timeline is FROZEN (epoch null) at the
+// interruption point, so a stop/finish resumes at the exact item +
+// offset. Durations come from the ffprobe fields stored at upload
+// (§9); if any item lacks a duration the position is unknown and
+// the resume falls back to the top.
+let positionBaseSec = 0;
+let positionEpochMs = null;
+// Last interruption point, for GET /api/breaking/status
+// `resumePosition: { mediaId, offsetSec } | null`.
+let interruptedPosition = null;
+let lastResumePosition = null;
+
+function playlistTotalSec() {
+  if (!playlist.length) return null;
+  let total = 0;
+  for (const item of playlist) {
+    if (typeof item.durationSec !== 'number' || item.durationSec <= 0) {
+      return null;
+    }
+    total += item.durationSec;
+  }
+  return total;
+}
+
+function positionSeconds() {
+  const total = playlistTotalSec();
+  if (total == null || total <= 0) return null;
+  const elapsed = positionBaseSec +
+    (positionEpochMs ? (Date.now() - positionEpochMs) / 1000 : 0);
+  return elapsed % total;
+}
+
+// { mediaId, offsetSec, positionSec } | null.
+function currentPosition() {
+  const total = playlistTotalSec();
+  const seconds = positionSeconds();
+  if (seconds == null) return null;
+  let acc = 0;
+  for (const item of playlist) {
+    if (seconds < acc + item.durationSec) {
+      return {
+        mediaId: item.id,
+        offsetSec: Math.max(0, seconds - acc),
+        positionSec: seconds
+      };
+    }
+    acc += item.durationSec;
+  }
+  return {
+    mediaId: playlist[0].id,
+    offsetSec: 0,
+    positionSec: 0
+  };
+}
+
+function persistBroadcastPosition() {
+  if (!broadcastProcess) return;
+  const pos = currentPosition();
+  if (!pos) return;
+  saveBroadcastState({
+    wasLive: true,
+    playlist: playlist.map((item) => item.id),
+    currentItemId: pos.mediaId,
+    offsetSec: Math.round(pos.offsetSec * 100) / 100,
+    startedAt
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Per-destination health (§2). Each tee slave is tracked separately:
+// { id, state, bytesSent, lastFrameAt, lastError }.
+// state: 'unknown' (not yet proven) | 'live' (bytes flowing) |
+// 'recovering' (FIFO errors, FFmpeg is retrying) | 'dead' (gave up
+// after DEST_MAX_FAILURES failed recoveries — detached, alerted).
+// bytesSent is the encoder's total muxed bytes while this destination
+// was live (the tee sends the same bytes to each slave; there is no
+// per-socket counter in FFmpeg's progress output). It is cumulative
+// across detach/respawn via sizeBase.
+// ---------------------------------------------------------------------------
+const DEST_IDS = ['facebook', 'youtube'];
+let destinations = {};
+
+function resetDestinations() {
+  destinations = {};
+  for (const id of DEST_IDS) {
+    destinations[id] = {
+      id,
+      state: 'unknown',
+      bytesSent: 0,
+      sizeBase: 0,
+      lastFrameAt: null,
+      lastError: null,
+      failures: 0,
+      lastFifoErrorAt: null
+    };
+  }
+}
+
+resetDestinations();
+
+function publicDestinations() {
+  return DEST_IDS.map((id) => {
+    const d = destinations[id];
+    return {
+      id: d.id,
+      state: d.state,
+      bytesSent: d.bytesSent,
+      lastFrameAt: d.lastFrameAt,
+      lastError: d.lastError,
+      // Extra, for operators that still check configuration.
+      configured: Boolean(
+        id === 'facebook' ? FACEBOOK_RTMPS_URL : YOUTUBE_RTMPS_URL
+      )
+    };
+  });
+}
+
+function allDestinationsLive() {
+  return DEST_IDS.every((id) => destinations[id].state === 'live');
+}
+
+function anyDestinationReceiving() {
+  return DEST_IDS.some((id) => destinations[id].state === 'live');
+}
+
+function recordDestinationFailure(id, reason) {
+  const d = destinations[id];
+  if (!d || d.state === 'dead') return;
+  d.lastFifoErrorAt = Date.now();
+  d.failures += 1;
+  d.lastError = reason;
+  if (d.state !== 'recovering') d.state = 'recovering';
+  if (d.failures >= DEST_MAX_FAILURES) markDestinationDead(id);
+}
+
+function markDestinationDead(id) {
+  const d = destinations[id];
+  d.state = 'dead';
+  d.lastError = d.lastError || 'Destination failed';
+  console.error(
+    `[destinations] ${id} marked dead after ${d.failures} failed ` +
+    `recoveries: ${d.lastError}`
+  );
+  sendAlert(
+    'destination_dead',
+    `Broadcast destination dead: ${id}`,
+    `The ${id} destination failed ${d.failures} times and was ` +
+    `detached so the other destination keeps full frame rate. ` +
+    `Last error: ${d.lastError}`,
+    'critical'
+  );
+  // Detach: respawn the encode WITHOUT the dead slave, so its blocked
+  // FIFO stops throttling the healthy destination (audit 1.16). Only
+  // for the playlist child — a breaking run is finite and short.
+  if (currentChildKind === 'playlist' && broadcastStatus !== 'stopping') {
+    const othersLive = DEST_IDS.some(
+      (x) =>
+        x !== id &&
+        (destinations[x].state === 'live' ||
+         destinations[x].state === 'unknown')
+    );
+    if (othersLive) respawnPlaylistChild([id]);
+  }
+}
+
+// Re-attach timer: a dead destination is retried on this interval by
+// respawning the encode with ALL destinations again. It gets a fresh
+// recovery budget; if it fails again it is detached again. Runs as
+// one global interval and no-ops whenever no playlist child is live.
+setInterval(() => {
+  try {
+    if (!broadcastProcess || currentChildKind !== 'playlist') return;
+    if (broadcastStatus === 'stopping') return;
+    const dead = DEST_IDS.filter(
+      (id) => destinations[id].state === 'dead'
+    );
+    if (!dead.length) return;
+    for (const id of dead) {
+      destinations[id].state = 'recovering';
+      destinations[id].failures = 0;
+      destinations[id].lastError = null;
+    }
+    console.log(
+      `[destinations] re-attaching dead destination(s): ${dead.join(', ')}`
+    );
+    respawnPlaylistChild([]);
+  } catch (error) {
+    console.error(`[destinations] re-attach failed: ${error.message}`);
+  }
+}, DEST_REATTACH_MS).unref();
 
 // Broadcast state.
 // status values: 'offline' | 'starting' | 'sending' | 'live' | 'error' | 'stopping'
@@ -161,6 +467,13 @@ let lastError = null;
 let errorLog = '';
 let connectTimer = null;
 let shuttingDown = false;
+// Double-start race guard (§10a): set BEFORE the privacy await in
+// the start handler, cleared when the spawn succeeds or fails. While
+// it is set, a second start gets 409 and a stop gets 409
+// {error:'starting'} instead of "no active broadcast".
+let broadcastStarting = false;
+// Live preview cache (§3): one frame, cached 5 s.
+let previewCache = null;
 
 // Breaking-news state (§3). While breaking is active the breaking
 // FFmpeg child is the current child (broadcastProcess); when it
@@ -204,10 +517,8 @@ const LIVE_MIN_FRAMES = 100;
 const STALL_MS = 30000;
 let lastFrameNumber = 0;
 let lastFrameAdvanceAt = null;
+let lastTotalSizeBytes = 0;
 let stallTimer = null;
-// Destinations whose tee FIFO reported an open failure, with the
-// (scrubbed) reason — used to explain a stall in lastError.
-const failedDestinations = new Map();
 
 function setBroadcastStatus(status) {
   broadcastStatus = status;
@@ -215,6 +526,12 @@ function setBroadcastStatus(status) {
   // running — clear it whenever the state is offline or error.
   if (status === 'offline' || status === 'error') {
     startedAt = null;
+  }
+  // A clean stop clears the per-destination picture (nothing is
+  // receiving any more); an 'error' keeps it, so the operator can
+  // still see which destination died.
+  if (status === 'offline') {
+    resetDestinations();
   }
 }
 
@@ -255,13 +572,20 @@ function checkFrameStall() {
   if (Date.now() - lastFrameAdvanceAt <= STALL_MS) return;
 
   let reason = `Stream stalled — no new frames for ${STALL_MS / 1000}s`;
-  if (failedDestinations.size) {
-    const parts = [...failedDestinations.entries()]
-      .map(([name, r]) => `${name} (${r})`);
-    reason += `; destinations failed: ${parts.join(', ')}`;
+  const failed = DEST_IDS
+    .filter((id) => destinations[id].lastError)
+    .map((id) => `${id} (${destinations[id].lastError})`);
+  if (failed.length) {
+    reason += `; destinations failed: ${failed.join(', ')}`;
   }
   reason += ' (destinations unreachable or stream keys rejected)';
   lastError = scrubSecrets(reason);
+  sendAlert(
+    'stall',
+    'Broadcast stalled',
+    lastError,
+    'critical'
+  );
   const child = broadcastProcess;
   setBroadcastStatus('error');
   killBroadcastChild(child);
@@ -292,9 +616,75 @@ function publicBreaking() {
     mediaIds: [...breaking.mediaIds],
     introMediaId: breaking.introMediaId,
     repeat: breaking.repeat,
-    currentRepeat: breaking.currentRepeat,
-    startedAt: breaking.startedAt
+    currentRepeat: breakingCurrentRepeat(),
+    startedAt: breaking.startedAt,
+    resumePosition: lastResumePosition
   };
+}
+
+// currentRepeat (audit 1.64): computed from the actual repeat
+// position — walk intro + clips using the ffprobe durations stored
+// at upload. Falls back to 1 while active when durations are
+// unknown, and 0 when idle.
+function breakingCurrentRepeat() {
+  if (!breaking.active) return 0;
+  const intro = breaking.introMediaId
+    ? mediaLibrary.find((item) => item.id === breaking.introMediaId)
+    : null;
+  const clips = breaking.mediaIds
+    .map((id) => mediaLibrary.find((item) => item.id === id))
+    .filter(Boolean);
+  if (
+    clips.length !== breaking.mediaIds.length ||
+    clips.some((c) => typeof c.durationSec !== 'number') ||
+    (intro && typeof intro.durationSec !== 'number')
+  ) {
+    return 1;
+  }
+  const elapsed =
+    (Date.now() - new Date(breaking.startedAt).getTime()) / 1000;
+  const introSec = intro ? intro.durationSec : 0;
+  const roundSec = clips.reduce((sum, c) => sum + c.durationSec, 0);
+  if (roundSec <= 0) return 1;
+  const intoRounds = Math.max(0, elapsed - introSec);
+  return Math.min(breaking.repeat, Math.floor(intoRounds / roundSec) + 1);
+}
+
+// Where the breaking run itself is playing right now (for the live
+// preview while breaking is active). Null when durations are unknown.
+function breakingPlaybackPosition() {
+  if (!breaking.active) return null;
+  const intro = breaking.introMediaId
+    ? mediaLibrary.find((item) => item.id === breaking.introMediaId)
+    : null;
+  const clips = breaking.mediaIds
+    .map((id) => mediaLibrary.find((item) => item.id === id))
+    .filter(Boolean);
+  if (
+    clips.length !== breaking.mediaIds.length ||
+    clips.some((c) => typeof c.durationSec !== 'number') ||
+    (intro && typeof intro.durationSec !== 'number')
+  ) {
+    return breaking.mediaIds.length
+      ? { mediaId: breaking.mediaIds[0], offsetSec: 0 }
+      : null;
+  }
+  const elapsed =
+    (Date.now() - new Date(breaking.startedAt).getTime()) / 1000;
+  const seq = [];
+  if (intro) seq.push(intro);
+  for (let round = 0; round < breaking.repeat; round++) {
+    for (const clip of clips) seq.push(clip);
+  }
+  let acc = 0;
+  for (const item of seq) {
+    if (elapsed < acc + item.durationSec) {
+      return { mediaId: item.id, offsetSec: Math.max(0, elapsed - acc) };
+    }
+    acc += item.durationSec;
+  }
+  const last = seq[seq.length - 1];
+  return last ? { mediaId: last.id, offsetSec: 0 } : null;
 }
 
 // First video file of a media list, for the ffprobe frame-size probe
@@ -311,8 +701,17 @@ function firstVideoPath(items) {
 // Throws on an empty playlist / unconfigured destinations / missing
 // font / missing configured reporter photo — the caller turns that
 // into a 400 before any child is spawned or killed.
-function buildFfmpegArgs({ listFile, loop, firstVideo }) {
-  const targets = getStreamTargets();
+// seekSec: input seek into the concat timeline (exact-position resume,
+// §7). excludeTargets: destination ids to leave out of the tee
+// (dead-slave detach, §2).
+function buildFfmpegArgs({ listFile, loop, firstVideo, seekSec = 0, excludeTargets = [] }) {
+  const allTargets = getStreamTargets();
+  const targets = allTargets.filter(
+    (target) => !excludeTargets.includes(target.name)
+  );
+  if (!targets.length) {
+    throw new Error('No streaming destinations remain configured.');
+  }
   const teeOutput = buildTeeOutput(targets);
 
   // Graphics are mandatory for the broadcast: a missing font fails
@@ -329,6 +728,12 @@ function buildFfmpegArgs({ listFile, loop, firstVideo }) {
     args.push('-stream_loop', '-1');
   }
 
+  // Input seek (before -i): seeks the concat timeline, so a resume
+  // skips already-played items and lands inside the current clip.
+  if (seekSec > 0) {
+    args.push('-ss', String(Math.round(seekSec * 100) / 100));
+  }
+
   args.push(
     '-f', 'concat',
     '-safe', '0',
@@ -343,6 +748,13 @@ function buildFfmpegArgs({ listFile, loop, firstVideo }) {
     // Video and audio mapping (audio comes from the playlist input)
     '-map', graphics.videoMap,
     '-map', '0:a:0?',
+
+    // Audio normalisation (§9): 48 kHz stereo AAC. -af is used
+    // instead of an audio branch in the complex graph because the
+    // graph fails when the first clip has no audio stream, while
+    // -af coexists with -filter_complex and is a no-op without audio
+    // (verified against real ffmpeg).
+    '-af', 'aresample=48000,aformat=channel_layouts=stereo',
 
     // Video encoding
     '-c:v', 'libx264',
@@ -376,7 +788,7 @@ function spawnBroadcastChild(kind, args) {
   errorLog = '';
   lastFrameNumber = 0;
   lastFrameAdvanceAt = null;
-  failedDestinations.clear();
+  lastTotalSizeBytes = 0;
 
   const child = spawn(FFMPEG_PATH, args, {
     stdio: ['ignore', 'ignore', 'pipe']
@@ -385,14 +797,17 @@ function spawnBroadcastChild(kind, args) {
   broadcastProcess = child;
   currentChildKind = kind;
   setBroadcastStatus('starting');
+  // The playlist timeline runs while this child runs; a breaking
+  // child freezes it (see the breaking start handler).
+  if (kind === 'playlist') positionEpochMs = Date.now();
 
   // Parse FFmpeg stderr line by line. Progress lines ("frame= ...")
   // prove frames are flowing into the tee muxer — that is the ONLY
   // signal that moves status to 'live'. They are not errors and are
   // not stored. A spawned process alone is 'sending', never 'live'.
-  // Per-destination delivery is NOT proven by a frame line (the tee
-  // feeds both outputs from one encode). All other lines are scrubbed
-  // of secrets first.
+  // Per-destination delivery is tracked separately (§2) from the
+  // tee FIFO lines; a frame line alone proves nothing about either
+  // platform. All other lines are scrubbed of secrets first.
   let stderrBuffer = '';
 
   child.stderr.on('data', chunk => {
@@ -408,6 +823,11 @@ function spawnBroadcastChild(kind, args) {
     // silent) would never have its frame= lines parsed — neither
     // the live gate nor the stall detector would ever see a frame.
     stderrBuffer += chunk.toString().replace(/\r/g, '\n');
+    // Cap the buffer (audit 1.72): one giant \n-less error line
+    // must not grow memory without bound.
+    if (stderrBuffer.length > 65536) {
+      stderrBuffer = stderrBuffer.slice(-65536);
+    }
     const lines = stderrBuffer.split('\n');
     stderrBuffer = lines.pop();
 
@@ -426,6 +846,24 @@ function spawnBroadcastChild(kind, args) {
         if (n > lastFrameNumber) {
           lastFrameNumber = n;
           lastFrameAdvanceAt = Date.now();
+          const sizeMatch = line.match(/size=\s*(\d+)kB/);
+          if (sizeMatch) {
+            lastTotalSizeBytes = Number(sizeMatch[1]) * 1024;
+          }
+          // Frames advancing with no FIFO error for a destination
+          // means that destination is receiving: mark it live and
+          // credit it the muxed bytes (see the §2 note on bytesSent).
+          // A 'recovering' destination is only promoted after the
+          // quiet period (see broadcastTick) — one frame line does
+          // not prove its FIFO reopened.
+          for (const id of DEST_IDS) {
+            const d = destinations[id];
+            if (d.state === 'unknown' || d.state === 'live') {
+              d.state = 'live';
+              d.bytesSent = d.sizeBase + lastTotalSizeBytes;
+              d.lastFrameAt = new Date().toISOString();
+            }
+          }
           if (broadcastProcess === child &&
               (broadcastStatus === 'starting' ||
                broadcastStatus === 'sending') &&
@@ -447,7 +885,7 @@ function spawnBroadcastChild(kind, args) {
           ['youtube', YOUTUBE_RTMPS_URL],
         ]) {
           if (url && rest.startsWith(url)) {
-            failedDestinations.set(
+            recordDestinationFailure(
               name,
               scrubSecrets(rest.slice(url.length).replace(/^:\s*/, '')),
             );
@@ -477,12 +915,19 @@ function spawnBroadcastChild(kind, args) {
         'Stream connection timed out after 60s ' +
         '(destinations unreachable or stream keys rejected)';
       setBroadcastStatus('error');
+      sendAlert(
+        'broadcast_error',
+        'Broadcast failed to connect',
+        lastError,
+        'critical'
+      );
       killBroadcastChild(child);
     }
   }, 60000);
-  // Stall watchdog: frames must keep ADVANCING, not just be printed.
+  // Stall watchdog + position persistence + destination quiet
+  // recovery: frames must keep ADVANCING, not just be printed.
   clearStallTimer();
-  stallTimer = setInterval(checkFrameStall, 5000);
+  stallTimer = setInterval(broadcastTick, 5000);
 
   child.on('spawn', () => {
     // Spawn alone proves nothing about the destinations — the status
@@ -499,6 +944,12 @@ function spawnBroadcastChild(kind, args) {
     clearStallTimer();
     lastError = scrubSecrets(error.message);
     setBroadcastStatus('error');
+    sendAlert(
+      'broadcast_error',
+      'Broadcast process failed',
+      lastError,
+      'critical'
+    );
     broadcastProcess = null;
     currentChildKind = null;
   });
@@ -523,13 +974,20 @@ function spawnBroadcastChild(kind, args) {
     if (kind === 'breaking') {
       if (code === 0) {
         // Breaking finished normally (all repeats played) — resume
-        // the playlist loop automatically, from the top.
+        // the playlist loop automatically, at the exact interrupted
+        // position (§7), not from the top.
         resetBreaking();
         try {
           resumePlaylistLoop();
         } catch (error) {
           lastError = scrubSecrets(error.message);
           setBroadcastStatus('error');
+          sendAlert(
+            'broadcast_error',
+            'Playlist resume failed after breaking news',
+            lastError,
+            'critical'
+          );
         }
         return;
       }
@@ -556,6 +1014,12 @@ function spawnBroadcastChild(kind, args) {
         }
       }
       setBroadcastStatus('error');
+      sendAlert(
+        'broadcast_error',
+        'Breaking news failed',
+        lastError,
+        'critical'
+      );
       return;
     }
 
@@ -583,27 +1047,116 @@ function spawnBroadcastChild(kind, args) {
     }
 
     setBroadcastStatus('error');
+    sendAlert(
+      'broadcast_error',
+      'Broadcast failed',
+      lastError,
+      'critical'
+    );
   });
 
   return child;
 }
 
-// Restart the playlist loop from the top (used after a breaking run
-// finishes normally and after a manual breaking stop). startedAt is
-// the ORIGINAL broadcast start time and is NOT reset here.
-function resumePlaylistLoop() {
+// 5 s tick while a broadcast child runs: stall check, exact-position
+// persistence (§7), and quiet-recovery promotion for destinations.
+function broadcastTick() {
+  checkFrameStall();
+  if (!broadcastProcess) return;
+  // A 'recovering' destination with no FIFO error for a while, while
+  // frames are still advancing, has recovered: its FIFO reopened
+  // (FFmpeg's attempt_recovery retries silently — success is not
+  // logged, so quiet + advancing frames is the recovery signal).
+  if (
+    lastFrameAdvanceAt &&
+    Date.now() - lastFrameAdvanceAt < 10000
+  ) {
+    for (const id of DEST_IDS) {
+      const d = destinations[id];
+      if (
+        d.state === 'recovering' &&
+        d.lastFifoErrorAt &&
+        Date.now() - d.lastFifoErrorAt > DEST_RECOVERY_QUIET_MS
+      ) {
+        d.state = 'live';
+        d.failures = 0;
+        d.lastError = null;
+        d.bytesSent = d.sizeBase + lastTotalSizeBytes;
+        d.lastFrameAt = new Date().toISOString();
+      }
+    }
+  }
+  // Persist the exact position (only while the playlist itself is
+  // playing — during breaking the timeline is frozen).
+  if (currentChildKind === 'playlist') persistBroadcastPosition();
+}
+
+// Restart the playlist loop at the exact interrupted position
+// (used after a breaking run finishes normally and after a manual
+// breaking stop). `resumePosition` is { mediaId, offsetSec } (or
+// null = from the top). startedAt is the ORIGINAL broadcast start
+// time and is NOT reset here.
+function resumePlaylistLoop(resumePosition) {
+  const pos = resumePosition || interruptedPosition || null;
+  const seekSec = seekSecondsForPosition(pos);
   createFFmpegPlaylist();
   const { args } = buildFfmpegArgs({
     listFile: FFMPEG_LIST,
     loop: true,
-    firstVideo: firstVideoPath(playlist)
+    firstVideo: firstVideoPath(playlist),
+    seekSec
   });
+  // The timeline restarts at the seek point.
+  positionBaseSec = seekSec;
   spawnBroadcastChild('playlist', args);
+}
+
+// Detach a dead destination (§2): kill the current playlist child
+// and respawn the encode WITHOUT the excluded destination(s), at the
+// exact current position, so the healthy destination keeps full
+// frame rate. Live destinations keep their cumulative bytesSent.
+function respawnPlaylistChild(excludeTargets) {
+  if (!broadcastProcess || currentChildKind !== 'playlist') return;
+  if (broadcastStatus === 'stopping') return;
+  const pos = currentPosition();
+  const seekSec = pos ? pos.positionSec : 0;
+  const oldChild = broadcastProcess;
+  broadcastProcess = null;
+  currentChildKind = null;
+  clearConnectTimer();
+  clearStallTimer();
+  killBroadcastChild(oldChild);
+  for (const id of DEST_IDS) {
+    const d = destinations[id];
+    if (d.state === 'live') d.sizeBase = d.bytesSent;
+  }
+  try {
+    createFFmpegPlaylist();
+    const { args } = buildFfmpegArgs({
+      listFile: FFMPEG_LIST,
+      loop: true,
+      firstVideo: firstVideoPath(playlist),
+      seekSec,
+      excludeTargets
+    });
+    positionBaseSec = seekSec;
+    spawnBroadcastChild('playlist', args);
+  } catch (error) {
+    lastError = scrubSecrets(error.message);
+    setBroadcastStatus('error');
+    sendAlert(
+      'broadcast_error',
+      'Broadcast failed while detaching a dead destination',
+      lastError,
+      'critical'
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Rate limits. The general limiter runs before auth so token brute-forcing
-// is throttled too. /health stays un-limited (monitoring).
+// is throttled too. /health is public (monitoring) but rate-limited
+// (audit 1.70) so it cannot be used as a free uptime oracle at any rate.
 // ---------------------------------------------------------------------------
 const generalLimiter = rateLimit({
   windowMs: GENERAL_LIMIT_WINDOW_MS,
@@ -627,45 +1180,202 @@ const uploadLimiter = rateLimit({
   }
 });
 
+const healthLimiter = rateLimit({
+  windowMs: Number(process.env.RATE_LIMIT_HEALTH_WINDOW_MS || 60 * 1000),
+  limit: Number(process.env.RATE_LIMIT_HEALTH_MAX || 120),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many requests, please try again later'
+  }
+});
+
+function tokenMatches(supplied, expected) {
+  const a = Buffer.from(expected);
+  const b = Buffer.from(supplied);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Two-token auth (§8): the operator token has full control, the
+// read-only token is GET-only. The old single API_TOKEN is ignored.
 function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
   const supplied = header.startsWith('Bearer ')
     ? header.slice(7)
     : '';
 
-  const expected = Buffer.from(API_TOKEN);
-  const received = Buffer.from(supplied);
-
-  if (
-    expected.length !== received.length ||
-    !crypto.timingSafeEqual(expected, received)
-  ) {
-    return res.status(401).json({
-      success: false,
-      message: 'Unauthorized'
-    });
+  if (supplied && tokenMatches(supplied, API_TOKEN_OPERATOR)) {
+    req.role = 'operator';
+    return next();
+  }
+  if (supplied && tokenMatches(supplied, API_TOKEN_READONLY)) {
+    req.role = 'readonly';
+    return next();
   }
 
+  return res.status(401).json({
+    success: false,
+    message: 'Unauthorized'
+  });
+}
+
+// Mutating routes: operator token only. A read-only token gets 403,
+// never a silent success.
+function requireOperator(req, res, next) {
+  if (req.role !== 'operator') {
+    return res.status(403).json({
+      success: false,
+      message: 'Read-only token cannot perform this action'
+    });
+  }
   next();
 }
 
-// Public health check. Does not expose secrets.
-app.get('/health', (req, res) => {
+// Public health check. Does not expose secrets. broadcastState is
+// honest: 'error' / 'offline' here means the broadcast is NOT fine,
+// even though the HTTP service itself is up.
+app.get('/health', healthLimiter, (req, res) => {
+  let broadcastStateValue = 'offline';
+  if (broadcastStatus === 'live') broadcastStateValue = 'live';
+  else if (
+    broadcastStatus === 'starting' ||
+    broadcastStatus === 'sending'
+  ) {
+    broadcastStateValue = 'sending';
+  } else if (broadcastStatus === 'error') {
+    broadcastStateValue = 'error';
+  }
   res.json({
     success: true,
     service: 'Nigraan Cloud Engine',
-    status: 'available'
+    status: 'available',
+    broadcastState: broadcastStateValue
   });
 });
 
 app.use('/api', generalLimiter);
 app.use('/api', authenticate);
 
+// ---------------------------------------------------------------------------
+// Storage quota (§6). usedBytes is the sum of the stored library sizes;
+// freeBytes is the remaining quota headroom (not disk free — the disk
+// check is separate, at upload time).
+// ---------------------------------------------------------------------------
+function mediaUsedBytes() {
+  return mediaLibrary.reduce(
+    (sum, item) => sum + (Number(item.size) || 0),
+    0
+  );
+}
+
+function diskFreeBytes() {
+  try {
+    const stats = fs.statfsSync(VIDEO_DIR);
+    return stats.bavail * stats.bsize;
+  } catch {
+    return null;
+  }
+}
+
+function storageInfo() {
+  const usedBytes = mediaUsedBytes();
+  return {
+    usedBytes,
+    quotaBytes: MEDIA_QUOTA_BYTES,
+    freeBytes: Math.max(0, MEDIA_QUOTA_BYTES - usedBytes)
+  };
+}
+
+function quotaRefusal(res, error, message) {
+  sendAlert(
+    error === 'disk_full' ? 'disk_full' : 'quota_refusal',
+    error === 'disk_full'
+      ? 'Disk full — upload refused'
+      : 'Media quota reached — upload refused',
+    message,
+    'critical'
+  );
+  return res.status(413).json({
+    success: false,
+    error,
+    message
+  });
+}
+
+// Pre-upload quota guard (runs BEFORE multer writes anything to disk):
+// refuse when used >= 90% of quota, when the disk has < 5 GB free, or
+// when the single upload (Content-Length) would exceed the quota.
+function checkUploadQuota(req, res, next) {
+  const usedBytes = mediaUsedBytes();
+  if (usedBytes >= 0.9 * MEDIA_QUOTA_BYTES) {
+    return quotaRefusal(
+      res,
+      'quota_exceeded',
+      'Media storage is over 90% of quota — delete old videos before uploading.'
+    );
+  }
+  const contentLength = Number(req.headers['content-length'] || 0);
+  if (
+    contentLength > 0 &&
+    usedBytes + contentLength > MEDIA_QUOTA_BYTES
+  ) {
+    return quotaRefusal(
+      res,
+      'quota_exceeded',
+      'This upload would exceed the media storage quota.'
+    );
+  }
+  const free = diskFreeBytes();
+  if (free !== null && free < DISK_FREE_MIN_BYTES) {
+    return quotaRefusal(
+      res,
+      'disk_full',
+      `Disk free space is below ${Math.round(DISK_FREE_MIN_BYTES / 1024 / 1024)} MB — delete old videos before uploading.`
+    );
+  }
+  next();
+}
+
 // List uploaded videos.
 app.get('/api/media', (req, res) => {
   res.json({
     success: true,
-    media: mediaLibrary
+    media: mediaLibrary,
+    storage: storageInfo()
+  });
+});
+
+// Delete a video (operator only). Removes the file AND the library
+// entry. If the media is in the active playlist, 409
+// {error:"in_playlist"} — the app removes it from the playlist first,
+// then deletes. No silent mutation.
+app.delete('/api/media/:id', requireOperator, (req, res) => {
+  const item = mediaLibrary.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    return res.status(404).json({
+      success: false,
+      message: 'Media not found'
+    });
+  }
+  if (playlist.some((entry) => entry.id === item.id)) {
+    return res.status(409).json({
+      success: false,
+      error: 'in_playlist',
+      message: 'Remove this video from the playlist before deleting it.'
+    });
+  }
+  if (SAFE_FILE_NAME.test(item.fileName || '')) {
+    try {
+      fs.unlinkSync(path.resolve(VIDEO_DIR, item.fileName));
+    } catch {}
+  }
+  mediaLibrary = mediaLibrary.filter((entry) => entry.id !== item.id);
+  writeJson(MEDIA_FILE, mediaLibrary);
+  res.json({
+    success: true,
+    message: 'Media deleted.',
+    media: { id: item.id }
   });
 });
 
@@ -698,15 +1408,16 @@ function sniffVideoMagic(filePath) {
   }
 }
 
-function probeVideo(filePath) {
+function probeVideoMeta(filePath) {
   return new Promise((resolve) => {
     execFile(
       FFPROBE_PATH,
       [
         '-v', 'error',
-        '-select_streams', 'v:0',
-        '-show_entries', 'stream=codec_type',
-        '-of', 'csv=p=0',
+        '-show_entries',
+        'stream=codec_type,codec_name,width,height,r_frame_rate',
+        '-show_entries', 'format=duration',
+        '-of', 'json',
         filePath
       ],
       { timeout: 30000 },
@@ -714,15 +1425,43 @@ function probeVideo(filePath) {
         if (error) {
           // ffprobe binary missing — fall back to magic bytes.
           if (error.code === 'ENOENT') {
-            return resolve(sniffVideoMagic(filePath));
+            return resolve({ valid: sniffVideoMagic(filePath) });
           }
-          return resolve(false);
+          return resolve({ valid: false });
         }
-        resolve(
-          stdout
-            .split('\n')
-            .some((line) => line.trim() === 'video')
-        );
+        try {
+          const parsed = JSON.parse(stdout);
+          const video = (parsed.streams || []).find(
+            (stream) => stream.codec_type === 'video'
+          );
+          if (!video) return resolve({ valid: false });
+          const audio = (parsed.streams || []).find(
+            (stream) => stream.codec_type === 'audio'
+          );
+          let fps = null;
+          if (video.r_frame_rate) {
+            const [num, den] = video.r_frame_rate.split('/').map(Number);
+            if (num && den) fps = Math.round((num / den) * 100) / 100;
+          }
+          const duration =
+            parsed.format && parsed.format.duration
+              ? Number(parsed.format.duration)
+              : null;
+          resolve({
+            valid: true,
+            durationSec:
+              duration != null && Number.isFinite(duration)
+                ? Math.round(duration * 1000) / 1000
+                : null,
+            width: video.width || null,
+            height: video.height || null,
+            fps,
+            codec: video.codec_name || null,
+            hasAudio: Boolean(audio)
+          });
+        } catch {
+          return resolve({ valid: false });
+        }
       }
     );
   });
@@ -749,13 +1488,15 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 2 * 1024 * 1024 * 1024
+    fileSize: MEDIA_MAX_UPLOAD_BYTES
   }
 });
 
 app.post(
   '/api/media/upload',
+  requireOperator,
   uploadLimiter,
+  checkUploadQuota,
   upload.single('video'),
   async (req, res, next) => {
     try {
@@ -766,9 +1507,22 @@ app.post(
         });
       }
 
-      const isVideo = await probeVideo(req.file.path);
+      // Content-Length can be absent (chunked) — re-check with the
+      // real size now that the file is on disk.
+      if (mediaUsedBytes() + req.file.size > MEDIA_QUOTA_BYTES) {
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {}
+        return quotaRefusal(
+          res,
+          'quota_exceeded',
+          'This upload would exceed the media storage quota.'
+        );
+      }
 
-      if (!isVideo) {
+      const meta = await probeVideoMeta(req.file.path);
+
+      if (!meta.valid) {
         try {
           fs.unlinkSync(req.file.path);
         } catch {}
@@ -788,6 +1542,16 @@ app.post(
         size: req.file.size,
         uploadedAt: new Date().toISOString()
       };
+
+      // Normalisation fields (§9): ffprobe metadata stored at upload
+      // and exposed by GET /api/media. Null when ffprobe was
+      // unavailable (magic-byte fallback) or the field is unknown.
+      if (meta.durationSec != null) item.durationSec = meta.durationSec;
+      if (meta.width != null) item.width = meta.width;
+      if (meta.height != null) item.height = meta.height;
+      if (meta.fps != null) item.fps = meta.fps;
+      if (meta.codec != null) item.codec = meta.codec;
+      if (typeof meta.hasAudio === 'boolean') item.hasAudio = meta.hasAudio;
 
       mediaLibrary.push(item);
 
@@ -813,7 +1577,7 @@ app.get('/api/playlist', (req, res) => {
 });
 
 // Replace playlist using uploaded media IDs.
-app.put('/api/playlist', (req, res) => {
+app.put('/api/playlist', requireOperator, (req, res) => {
   if (broadcastProcess || breaking.active) {
     return res.status(409).json({
       success: false,
@@ -830,6 +1594,15 @@ app.put('/api/playlist', (req, res) => {
     return res.status(400).json({
       success: false,
       message: 'mediaIds must be an array of strings'
+    });
+  }
+
+  // An empty playlist is rejected at save time (audit 1.65) — the
+  // next start would only fail with "Playlist is empty".
+  if (ids.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'mediaIds must not be empty'
     });
   }
 
@@ -874,7 +1647,7 @@ app.get('/api/graphics', (req, res) => {
   }
 });
 
-app.put('/api/graphics', (req, res) => {
+app.put('/api/graphics', requireOperator, (req, res) => {
   try {
     const graphics = updateGraphics(req.body);
 
@@ -915,6 +1688,7 @@ const photoUpload = multer({
 
 app.post(
   '/api/graphics/reporter/photo',
+  requireOperator,
   uploadLimiter,
   photoUpload.single('photo'),
   (req, res, next) => {
@@ -980,7 +1754,7 @@ app.post(
 
 // Remove the reporter photo (idempotent — 200 even when no photo
 // exists). Clears reporter.photo in reporter.json; the file is gone.
-app.delete('/api/graphics/reporter/photo', (req, res) => {
+app.delete('/api/graphics/reporter/photo', requireOperator, (req, res) => {
   try {
     fs.unlinkSync(PHOTO_PATH);
   } catch {}
@@ -1095,13 +1869,135 @@ function privacyOutcome(privacy, youtube) {
   }
 }
 
+// Timeline offset (seconds) for a resume position
+// { mediaId, offsetSec } or { ..., positionSec }. 0 = from the top
+// (also the fallback when durations are unknown).
+function seekSecondsForPosition(pos) {
+  if (!pos) return 0;
+  if (typeof pos.positionSec === 'number') return pos.positionSec;
+  if (pos.mediaId) {
+    let acc = 0;
+    for (const item of playlist) {
+      if (typeof item.durationSec !== 'number') return 0;
+      if (item.id === pos.mediaId) {
+        return acc + (pos.offsetSec || 0);
+      }
+      acc += item.durationSec;
+    }
+  }
+  return 0;
+}
+
 // Start continuous cloud playout to Facebook + YouTube simultaneously
 // (FFmpeg tee muxer) with the news graphics burned in.
-app.post('/api/broadcast/start', async (req, res) => {
+// Shared by POST /api/broadcast/start and the auto-resume path (§5).
+// The caller must already hold the start guards (no process running,
+// not already starting). broadcastStarting is set BEFORE the privacy
+// await (§10a) and cleared on every exit path, so a concurrent start
+// or a stop during the privacy call can never orphan a child.
+async function doStartBroadcast({ privacy = 'public', resumePosition = null } = {}) {
+  broadcastStarting = true;
+  try {
+    const seekSec = seekSecondsForPosition(resumePosition);
+    let ffmpegArgs;
+    let targets;
+
+    try {
+      createFFmpegPlaylist();
+      ({ args: ffmpegArgs, targets } = buildFfmpegArgs({
+        listFile: FFMPEG_LIST,
+        loop: true,
+        firstVideo: firstVideoPath(playlist),
+        seekSec
+      }));
+    } catch (error) {
+      return {
+        ok: false,
+        status: 400,
+        message: scrubSecrets(error.message)
+      };
+    }
+
+    // YouTube privacy is applied via the Live Streaming API BEFORE
+    // FFmpeg spawns, so the broadcast exists with the right privacy
+    // when the RTMP push arrives. A privacy failure NEVER blocks going
+    // live — the RTMP stream still starts. Facebook privacy is NOT
+    // applied in v1.0.1 (RTMP cannot set it — §4.3).
+    let youtube = { applied: false, reason: 'tokens_not_configured' };
+    try {
+      youtube = await applyYouTubePrivacy({
+        privacy,
+        youtubeRtmpsUrl: YOUTUBE_RTMPS_URL
+      });
+    } catch {
+      youtube = { applied: false, reason: 'api_error' };
+    }
+
+    const outcome = privacyOutcome(privacy, youtube);
+    const privacyDetails = {
+      youtube: { applied: youtube.applied, reason: youtube.reason },
+      facebook: { applied: false, reason: 'not_supported_via_rtmp' }
+    };
+
+    try {
+      resetDestinations();
+      positionBaseSec = seekSec;
+      lastResumePosition = null;
+      interruptedPosition = null;
+      spawnBroadcastChild('playlist', ffmpegArgs);
+      startedAt = new Date().toISOString();
+      const startPos = resumePosition && resumePosition.mediaId
+        ? resumePosition
+        : (playlist[0] ? { mediaId: playlist[0].id, offsetSec: 0 } : null);
+      saveBroadcastState({
+        wasLive: true,
+        playlist: playlist.map((item) => item.id),
+        currentItemId: startPos ? startPos.mediaId : null,
+        offsetSec: startPos ? (startPos.offsetSec || 0) : 0,
+        startedAt,
+        privacy
+      });
+
+      return { ok: true, outcome, privacyDetails, targets };
+    } catch (error) {
+      clearConnectTimer();
+      clearStallTimer();
+      broadcastProcess = null;
+      currentChildKind = null;
+      lastError = scrubSecrets(error.message);
+      setBroadcastStatus('error');
+      sendAlert(
+        'broadcast_error',
+        'Broadcast failed to start',
+        lastError,
+        'critical'
+      );
+
+      return {
+        ok: false,
+        status: 500,
+        message: 'Unable to start FFmpeg',
+        error: scrubSecrets(error.message)
+      };
+    }
+  } finally {
+    broadcastStarting = false;
+  }
+}
+
+app.post('/api/broadcast/start', requireOperator, async (req, res) => {
   if (broadcastProcess) {
     return res.status(409).json({
       success: false,
       message: 'Broadcast is already running'
+    });
+  }
+
+  if (broadcastStarting) {
+    return res.status(409).json({
+      success: false,
+      error: 'starting',
+      message: 'Broadcast is already starting'
     });
   }
 
@@ -1118,75 +2014,23 @@ app.post('/api/broadcast/start', async (req, res) => {
     });
   }
 
-  let ffmpegArgs;
-  let targets;
+  const result = await doStartBroadcast({ privacy });
 
-  try {
-    createFFmpegPlaylist();
-    ({ args: ffmpegArgs, targets } = buildFfmpegArgs({
-      listFile: FFMPEG_LIST,
-      loop: true,
-      firstVideo: firstVideoPath(playlist)
-    }));
-  } catch (error) {
-    return res.status(400).json({
-      success: false,
-      message: scrubSecrets(error.message)
-    });
+  if (!result.ok) {
+    const bodyOut = { success: false, message: result.message };
+    if (result.error) bodyOut.error = result.error;
+    return res.status(result.status).json(bodyOut);
   }
 
-  // YouTube privacy is applied via the Live Streaming API BEFORE
-  // FFmpeg spawns, so the broadcast exists with the right privacy
-  // when the RTMP push arrives. A privacy failure NEVER blocks going
-  // live — the RTMP stream still starts. Facebook privacy is NOT
-  // applied in v1.0.1 (RTMP cannot set it — §4.3).
-  let youtube = { applied: false, reason: 'tokens_not_configured' };
-  try {
-    youtube = await applyYouTubePrivacy({
-      privacy,
-      youtubeRtmpsUrl: YOUTUBE_RTMPS_URL
-    });
-  } catch {
-    youtube = { applied: false, reason: 'api_error' };
-  }
-
-  const outcome = privacyOutcome(privacy, youtube);
-  const privacyDetails = {
-    youtube: { applied: youtube.applied, reason: youtube.reason },
-    facebook: { applied: false, reason: 'not_supported_via_rtmp' }
-  };
-
-  try {
-    spawnBroadcastChild('playlist', ffmpegArgs);
-    startedAt = new Date().toISOString();
-
-    res.json({
-      success: true,
-      message: 'Broadcast process started.',
-      status: broadcastStatus,
-      privacyApplied: outcome.applied,
-      privacyMessage: outcome.message,
-      privacyDetails,
-      destinations: targets.map(target => ({
-        name: target.name,
-        configured: true,
-        status: 'connection_unverified'
-      }))
-    });
-  } catch (error) {
-    clearConnectTimer();
-    clearStallTimer();
-    broadcastProcess = null;
-    currentChildKind = null;
-    lastError = scrubSecrets(error.message);
-    setBroadcastStatus('error');
-
-    res.status(500).json({
-      success: false,
-      message: 'Unable to start FFmpeg',
-      error: scrubSecrets(error.message)
-    });
-  }
+  res.json({
+    success: true,
+    message: 'Broadcast process started.',
+    status: broadcastStatus,
+    privacyApplied: result.outcome.applied,
+    privacyMessage: result.outcome.message,
+    privacyDetails: result.privacyDetails,
+    destinations: publicDestinations()
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1195,7 +2039,7 @@ app.post('/api/broadcast/start', async (req, res) => {
 // loop RESUMES automatically from the top (position NOT preserved).
 // Breaking works ONLY while a broadcast is running.
 // ---------------------------------------------------------------------------
-app.post('/api/breaking/start', (req, res) => {
+app.post('/api/breaking/start', requireOperator, (req, res) => {
   if (!broadcastProcess || broadcastStatus === 'stopping') {
     return res.status(409).json({
       success: false,
@@ -1290,6 +2134,24 @@ app.post('/api/breaking/start', (req, res) => {
     });
   }
 
+  // Freeze the playlist timeline at the exact interruption point
+  // (§7): the resume position is captured NOW, before the playlist
+  // child is killed, and the timeline stops advancing while breaking
+  // plays. GET /api/breaking/status reports it as resumePosition.
+  const interruption = currentPosition();
+  interruptedPosition = interruption;
+  lastResumePosition = interruption
+    ? {
+        mediaId: interruption.mediaId,
+        offsetSec: Math.round(interruption.offsetSec * 100) / 100
+      }
+    : null;
+  if (interruption) {
+    positionBaseSec = interruption.positionSec;
+    positionEpochMs = null;
+    persistBroadcastPosition();
+  }
+
   // Stop the playlist child, then spawn the breaking child. The old
   // child's close handler is neutralised by clearing broadcastProcess
   // first (its handlers check identity), so its exit cannot touch
@@ -1339,7 +2201,7 @@ app.post('/api/breaking/start', (req, res) => {
 // Stop the breaking clips (if any) and resume the playlist loop.
 // Idempotent: 200 with idle status when nothing is breaking, and
 // also when no broadcast is running at all.
-app.post('/api/breaking/stop', (req, res) => {
+app.post('/api/breaking/stop', requireOperator, (req, res) => {
   if (!breaking.active) {
     return res.json({
       success: true,
@@ -1357,7 +2219,10 @@ app.post('/api/breaking/stop', (req, res) => {
   if (child) killBroadcastChild(child);
 
   try {
+    // Resume at the exact interrupted position (§7) — the v1.0.1
+    // restart-from-the-top behaviour is superseded.
     resumePlaylistLoop();
+    persistBroadcastPosition();
   } catch (error) {
     lastError = scrubSecrets(error.message);
     setBroadcastStatus('error');
@@ -1386,7 +2251,18 @@ app.get('/api/breaking/status', (req, res) => {
 });
 
 // Stop broadcast.
-app.post('/api/broadcast/stop', (req, res) => {
+app.post('/api/broadcast/stop', requireOperator, (req, res) => {
+  // A stop DURING the start (privacy await still pending) is 409
+  // {error:"starting"} (§10a) — not "no active broadcast", because
+  // the stream is about to start.
+  if (broadcastStarting) {
+    return res.status(409).json({
+      success: false,
+      error: 'starting',
+      message: 'Broadcast is starting — stop will be available once it is running'
+    });
+  }
+
   if (!broadcastProcess) {
     setBroadcastStatus('offline');
 
@@ -1400,6 +2276,9 @@ app.post('/api/broadcast/stop', (req, res) => {
   const child = broadcastProcess;
 
   setBroadcastStatus('stopping');
+  // An explicit stop means the broadcast must NOT auto-resume on the
+  // next process start (§5).
+  saveBroadcastState({ wasLive: false });
 
   child.once('close', () => {
     if (broadcastProcess === child) {
@@ -1408,7 +2287,9 @@ app.post('/api/broadcast/stop', (req, res) => {
     }
   });
 
-  child.kill('SIGTERM');
+  try {
+    child.kill('SIGTERM');
+  } catch {}
   // FFmpeg can block writing to full tee FIFOs and ignore SIGTERM
   // (proven: a stalled stream needed SIGKILL) — force it after 5s
   // so a stop never hangs in 'stopping'.
@@ -1429,49 +2310,133 @@ app.post('/api/broadcast/stop', (req, res) => {
 app.get('/api/broadcast/status', (req, res) => {
   res.json({
     success: true,
-    status: broadcastStatus,
+    // Top-level `live` means the encoder is running AND at least one
+    // destination is receiving (§2) — the frame gate alone is not
+    // enough once per-destination health exists.
+    status:
+      broadcastStatus === 'live' && !anyDestinationReceiving()
+        ? 'error'
+        : broadcastStatus,
     startedAt,
     lastError,
     playlistCount: playlist.length,
     breakingActive: breaking.active,
-    destinations: [
-      {
-        name: 'facebook',
-        configured: Boolean(process.env.FACEBOOK_RTMPS_URL)
-      },
-      {
-        name: 'youtube',
-        configured: Boolean(process.env.YOUTUBE_RTMPS_URL)
-      }
-    ]
+    destinations: publicDestinations(),
+    allDestinationsLive: allDestinationsLive(),
+    alertsConfigured: alertsConfigured()
   });
 });
 
-// Configured destinations (Facebook / YouTube) — names and whether
-// each is configured only. Stream keys and URLs are never returned.
+// Configured destinations (Facebook / YouTube) — per-destination
+// health objects (§2), the same objects as in the status response.
+// Stream keys and URLs are never returned.
 app.get('/api/broadcast/destinations', (req, res) => {
-  const destinations = [
-    {
-      name: 'facebook',
-      configured: Boolean(process.env.FACEBOOK_RTMPS_URL)
-    },
-    {
-      name: 'youtube',
-      configured: Boolean(process.env.YOUTUBE_RTMPS_URL)
-    }
-  ];
-
   res.json({
     success: true,
-    destinations
+    destinations: publicDestinations()
   });
 });
 
-// Upload errors.
+// ---------------------------------------------------------------------------
+// Live preview (§3). One fresh JPEG snapshot of the current program:
+// while live, the frame at the current playlist/breaking position;
+// while idle, the first frame of the current playlist item. One frame
+// on demand, cached 5 s — no second encode. The frame is extracted
+// from the source clip (graphics overlays are NOT composited into the
+// preview). Operator OR read-only token.
+// ---------------------------------------------------------------------------
+function capturePreviewFrame() {
+  const now = Date.now();
+  if (previewCache && now - previewCache.at < 5000) {
+    return Promise.resolve(previewCache);
+  }
+
+  let item = null;
+  let offsetSec = 0;
+  let state = 'idle';
+  const isLive = Boolean(
+    broadcastProcess &&
+    (broadcastStatus === 'live' ||
+     broadcastStatus === 'sending' ||
+     broadcastStatus === 'starting')
+  );
+
+  if (isLive) {
+    state = 'live';
+    let pos = null;
+    if (breaking.active) {
+      pos = breakingPlaybackPosition();
+    } else {
+      pos = currentPosition();
+    }
+    if (pos) {
+      item = mediaLibrary.find((entry) => entry.id === pos.mediaId);
+      offsetSec = pos.offsetSec || 0;
+    }
+    if (!item && playlist.length) item = playlist[0];
+  } else if (playlist.length) {
+    item = playlist[0];
+  }
+
+  if (!item || !SAFE_FILE_NAME.test(item.fileName || '')) {
+    return Promise.resolve(null);
+  }
+  const filePath = path.resolve(VIDEO_DIR, item.fileName);
+  if (!fs.existsSync(filePath)) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    execFile(
+      PREVIEW_FFMPEG_PATH,
+      [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-ss', String(Math.max(0, offsetSec)),
+        '-i', filePath,
+        '-frames:v', '1',
+        '-q:v', '4',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        '-'
+      ],
+      { timeout: 15000, maxBuffer: 10 * 1024 * 1024, encoding: 'buffer' },
+      (error, stdout) => {
+        if (error || !stdout || stdout.length < 100) {
+          return resolve(null);
+        }
+        previewCache = {
+          at: now,
+          atIso: new Date(now).toISOString(),
+          state,
+          buf: Buffer.from(stdout)
+        };
+        resolve(previewCache);
+      }
+    );
+  });
+}
+
+app.get('/api/broadcast/preview', async (req, res) => {
+  const frame = await capturePreviewFrame();
+  if (!frame) {
+    return res.status(503).json({
+      success: false,
+      error: 'No preview frame available'
+    });
+  }
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('X-Preview-At', frame.atIso);
+  res.setHeader('X-Preview-State', frame.state);
+  res.send(frame.buf);
+});
+
+// Upload errors. An oversize upload is 413, not 400 (audit 1.66),
+// so the app can distinguish "too big" from "invalid".
 app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
-    return res.status(400).json({
+    const tooLarge = error.code === 'LIMIT_FILE_SIZE';
+    return res.status(tooLarge ? 413 : 400).json({
       success: false,
+      error: tooLarge ? 'upload_too_large' : undefined,
       message: scrubSecrets(error.message)
     });
   }
@@ -1495,37 +2460,158 @@ app.use((error, req, res, next) => {
 // streaming while a restarted server reports 'offline'. If the
 // operator then starts a new broadcast, two FFmpeg processes would
 // stream to the same destinations. On startup, kill any FFmpeg whose
-// command line references THIS engine's playlist file, so a restart
-// can never produce duplicate streams. Only the ffmpeg binary itself
-// is matched — never node or a shell.
+// command line references THIS engine's playlist file — BOTH the
+// playlist list and the breaking list (audit 1.11: the breaking child
+// runs off FFMPEG_BREAKING_LIST and used to survive the sweep). Only
+// the ffmpeg binary itself is matched — never node or a shell.
 (function killStaleBroadcastFfmpeg() {
-  try {
-    const { execFileSync } = require('child_process');
-    const out = execFileSync('pgrep', ['-af', FFMPEG_LIST], { encoding: 'utf8' });
-    for (const line of out.split('\n')) {
-      const m = line.match(/^\s*(\d+)\s+(.*)$/);
-      if (!m) continue;
-      const pid = Number(m[1]);
-      const cmdline = m[2] || '';
-      if (!/(^|\/)ffmpeg(\s|$)/.test(cmdline)) continue;
-      if (!pid || pid === process.pid) continue;
-      console.log(`Removing stale broadcast FFmpeg (pid ${pid}) from a previous server process.`);
-      try { process.kill(pid, 'SIGTERM'); } catch {}
-      // An orphan blocked on full tee FIFOs may ignore SIGTERM.
-      setTimeout(() => { try { process.kill(pid, 'SIGKILL'); } catch {} }, 3000);
-    }
-  } catch (e) {
-    // pgrep exits 1 when nothing matches — that is the normal case.
-    // ENOENT means pgrep is not installed on this system.
-    if (e && e.code !== 1 && e.code !== 'ENOENT') {
-      console.log(`Stale-broadcast sweep skipped: ${e.message}`);
+  const { execFileSync } = require('child_process');
+  for (const listFile of [FFMPEG_LIST, FFMPEG_BREAKING_LIST]) {
+    try {
+      const out = execFileSync('pgrep', ['-af', listFile], { encoding: 'utf8' });
+      for (const line of out.split('\n')) {
+        const m = line.match(/^\s*(\d+)\s+(.*)$/);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const cmdline = m[2] || '';
+        if (!/(^|\/)ffmpeg(\s|$)/.test(cmdline)) continue;
+        if (!pid || pid === process.pid) continue;
+        console.log(`Removing stale broadcast FFmpeg (pid ${pid}) from a previous server process.`);
+        try { process.kill(pid, 'SIGTERM'); } catch {}
+        // An orphan blocked on full tee FIFOs may ignore SIGTERM.
+        setTimeout(() => { try { process.kill(pid, 'SIGKILL'); } catch {} }, 3000);
+      }
+    } catch (e) {
+      // pgrep exits 1 when nothing matches — that is the normal case
+      // (execFileSync puts the exit code in e.status, not e.code).
+      // ENOENT means pgrep is not installed on this system.
+      if (e && e.status !== 1 && e.code !== 'ENOENT') {
+        console.log(`Stale-broadcast sweep skipped: ${e.message}`);
+      }
     }
   }
 })();
 
-const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Nigraan Cloud Engine listening on port ${PORT}`);
+// Stale temp files (audit 1.73): writeJson / photo writes leave
+// `*.tmp` files behind when the process dies mid-write. Sweep them
+// on startup so they never accumulate.
+(function sweepStaleTmpFiles() {
+  for (const dir of [
+    DATA_DIR,
+    path.join(DATA_DIR, 'graphics'),
+    VIDEO_DIR
+  ]) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith('.tmp')) continue;
+      try {
+        fs.unlinkSync(path.join(dir, entry));
+      } catch {}
+    }
+  }
+})();
+
+const server = app.listen(PORT, HOST, () => {
+  console.log(`Nigraan Cloud Engine listening on ${HOST}:${PORT}`);
+  // Auto-resume (§5): if the previous process died while live,
+  // systemd restarted the PROCESS — now the engine resumes the
+  // BROADCAST. Runs after listen so /health answers during retries.
+  setImmediate(() => {
+    autoResumeBroadcast().catch((error) => {
+      console.error(`[auto-resume] failed: ${error.message}`);
+    });
+  });
 });
+
+server.on('error', (error) => {
+  console.error(`[fatal] HTTP server error: ${error.message}`);
+  process.exit(1);
+});
+
+// Auto-resume (§5): on process start, if broadcast-state.json says
+// the broadcast was live, resume it at the stored item + offset.
+// Bounded retries with backoff (max AUTO_RESUME_MAX_ATTEMPTS); after
+// the last attempt the status is `error` + an alert, and wasLive is
+// cleared so a later restart does not loop forever.
+async function autoResumeBroadcast() {
+  const state = broadcastState;
+  if (!state || !state.wasLive) return;
+  if (!Array.isArray(state.playlist) || !state.playlist.length) {
+    console.log('[auto-resume] wasLive but no stored playlist — not resuming');
+    return;
+  }
+  const items = state.playlist
+    .map((id) => mediaLibrary.find((entry) => entry.id === id))
+    .filter(Boolean);
+  if (items.length !== state.playlist.length) {
+    console.error(
+      '[auto-resume] stored playlist references missing media — not resuming'
+    );
+    lastError =
+      'Auto-resume failed: playlist references media that no longer exists';
+    setBroadcastStatus('error');
+    sendAlert(
+      'auto_resume_failed',
+      'Auto-resume failed',
+      lastError,
+      'critical'
+    );
+    saveBroadcastState({ wasLive: false });
+    return;
+  }
+
+  playlist = items;
+  writeJson(PLAYLIST_FILE, playlist);
+  const resumePosition =
+    state.currentItemId != null
+      ? {
+          mediaId: state.currentItemId,
+          offsetSec: state.offsetSec || 0
+        }
+      : null;
+
+  for (let attempt = 1; attempt <= AUTO_RESUME_MAX_ATTEMPTS; attempt++) {
+    if (broadcastProcess || broadcastStarting) return;
+    console.log(
+      `[auto-resume] attempt ${attempt}/${AUTO_RESUME_MAX_ATTEMPTS} ` +
+      `to resume broadcast${resumePosition ? ` at ${resumePosition.mediaId} +${resumePosition.offsetSec}s` : ''}`
+    );
+    const result = await doStartBroadcast({
+      privacy: state.privacy || 'public',
+      resumePosition
+    });
+    if (result.ok) {
+      console.log('[auto-resume] broadcast resumed');
+      return;
+    }
+    console.error(
+      `[auto-resume] attempt ${attempt} failed: ${result.message}`
+    );
+    if (attempt < AUTO_RESUME_MAX_ATTEMPTS) {
+      const backoff = Math.min(
+        AUTO_RESUME_BACKOFF_MS * Math.pow(2, attempt - 1),
+        60000
+      );
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    }
+  }
+
+  lastError =
+    `Auto-resume failed after ${AUTO_RESUME_MAX_ATTEMPTS} attempts`;
+  setBroadcastStatus('error');
+  sendAlert(
+    'auto_resume_failed',
+    'Auto-resume failed',
+    lastError,
+    'critical'
+  );
+  saveBroadcastState({ wasLive: false });
+}
 
 function waitForChildExit(child, timeoutMs) {
   return new Promise((resolve) => {
@@ -1546,12 +2632,17 @@ function waitForChildExit(child, timeoutMs) {
   });
 }
 
-async function shutdown(signal) {
+async function shutdown(signal, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Received ${signal}, shutting down...`);
 
   if (broadcastProcess) {
+    // Persist the exact position before the child dies, so a restart
+    // can resume mid-clip. wasLive is deliberately NOT cleared here:
+    // a crash / reboot / service restart must auto-resume (§5); only
+    // an explicit API stop clears it.
+    persistBroadcastPosition();
     const child = broadcastProcess;
     setBroadcastStatus('stopping');
     try {
@@ -1562,12 +2653,31 @@ async function shutdown(signal) {
     setBroadcastStatus('offline');
   }
 
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 10000);
+  server.close(() => process.exit(exitCode));
+  setTimeout(() => process.exit(exitCode || 1), 10000);
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
+
+// Crash handlers (audit 1.42): never die silently. Log loudly,
+// attempt a clean shutdown (stop FFmpeg, close the server), then
+// exit non-zero so systemd counts the failure and restarts us.
+process.on('uncaughtException', (error) => {
+  console.error('[fatal] uncaughtException:', error && error.stack ? error.stack : error);
+  shutdown('uncaughtException', 1).catch(() => {
+    setTimeout(() => process.exit(1), 1500);
+  });
+  setTimeout(() => process.exit(1), 1500);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[fatal] unhandledRejection:', reason && reason.stack ? reason.stack : reason);
+  shutdown('unhandledRejection', 1).catch(() => {
+    setTimeout(() => process.exit(1), 1500);
+  });
+  setTimeout(() => process.exit(1), 1500);
+});
 
 // Exported for the test suite (scrubSecrets is asserted directly by
 // test/privacy.test.js). Harmless when run as `node server.js`.

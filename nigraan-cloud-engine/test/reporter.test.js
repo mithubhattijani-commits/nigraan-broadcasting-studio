@@ -106,9 +106,9 @@ async function main() {
       headers: { Authorization: `Bearer ${eng.token}` },
       body: formBig
     });
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 413);
     assert.equal(fs.existsSync(photoOnDisk()), false);
-    console.log('PASS: >10 MB photo rejected 400');
+    console.log('PASS: >10 MB photo rejected 413 (oversize, audit 1.66)');
 
     // --- Accepts a small RGBA PNG ------------------------------------
     let up = await uploadPhoto(fx.pngRgba);
@@ -273,14 +273,16 @@ async function main() {
       '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
     const ge = require(path.join(eng.dir, 'graphics_engine.js'));
 
-    // No photo: v1.0.0 graph (legacy lower-thirds, no reporter input).
+    // No photo: legacy lower-thirds, no reporter input. The graph now
+    // starts with the v1.0.2 normalisation filter (1280×720/25fps).
     let args = ge.getGraphicsArgs();
     assert.ok(!args.filterGraph.includes('format=rgba'));
     assert.ok(!args.filterGraph.includes('[reporter]'));
     assert.ok(args.filterGraph.includes('y=h-155'));
     assert.ok(args.filterGraph.includes('y=h-108'));
+    assert.ok(args.filterGraph.includes('scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720'), args.filterGraph);
     assert.deepEqual(args.inputArgs, ['-loop', '1', '-i', path.join(eng.dir, 'assets', 'nigraan_logo.png')]);
-    console.log('PASS: getGraphicsArgs with no photo is v1.0.0-identical');
+    console.log('PASS: getGraphicsArgs with no photo has legacy lower-thirds + normalisation filter');
 
     // With photo: rgba overlay at 1280×720 reference geometry, legacy
     // lower-thirds gone, plate present. (Logo exists, so the photo is
@@ -307,11 +309,13 @@ async function main() {
     assert.ok(args.filterGraph.includes('fontcolor=0xFFD166:fontsize=21'), 'location line below plate');
     console.log('PASS: getGraphicsArgs with photo has rgba overlay 232×251 at 18:90, no legacy lower-thirds');
 
-    // Frame-size probe scales geometry (640×360 → half).
+    // v1.0.2 §9: the stream is normalised to 1280×720 BEFORE the
+    // graphics, so a 640×360 source gets the 1280×720 reference
+    // geometry (the old probe-scaled geometry is gone — audit 1.36).
     args = ge.getGraphicsArgs(fx.video640);
-    assert.ok(args.filterGraph.includes('scale=116:126,format=rgba'), args.filterGraph);
-    assert.ok(args.filterGraph.includes('overlay=9:45:format=auto'), args.filterGraph);
-    console.log('PASS: geometry scales from ffprobe-probed frame size (640×360)');
+    assert.ok(args.filterGraph.includes('scale=232:251,format=rgba'), args.filterGraph);
+    assert.ok(args.filterGraph.includes('overlay=18:90:format=auto'), args.filterGraph);
+    console.log('PASS: 640×360 source gets 1280×720 reference geometry (normalised stream)');
 
     // Probe failure falls back to the 1280×720 reference frame.
     args = ge.getGraphicsArgs('/nonexistent/video.mp4');

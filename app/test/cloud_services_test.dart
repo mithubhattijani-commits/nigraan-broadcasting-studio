@@ -25,6 +25,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nigraan_broadcasting_studio/config/app_config.dart';
 import 'package:nigraan_broadcasting_studio/services/api_client.dart';
 import 'package:nigraan_broadcasting_studio/services/broadcast_service.dart';
+import 'package:nigraan_broadcasting_studio/services/cloud_error.dart';
+import 'package:nigraan_broadcasting_studio/services/cloud_media_service.dart';
+import 'package:nigraan_broadcasting_studio/services/cloud_settings.dart';
 import 'package:nigraan_broadcasting_studio/services/system_health_service.dart';
 
 import 'test_server.dart';
@@ -66,12 +69,14 @@ void main() {
       late ApiClient api;
       late BroadcastService broadcast;
       late SystemHealthService health;
+      late CloudMediaService media;
 
       setUpAll(() async {
         server = await TestServer.bindFixed(kTestPort);
         api = ApiClient(authHeaders: _authHeaders);
         broadcast = BroadcastService(api);
         health = SystemHealthService(broadcast);
+        media = CloudMediaService(api, CloudSettings());
       });
 
       tearDownAll(() async {
@@ -147,6 +152,37 @@ void main() {
             'startedAt': '2026-12-01T08:30:00.000Z',
           },
         });
+        server.route('GET', '/api/media', json: {
+          'success': true,
+          'media': [
+            {
+              'id': 'media-1',
+              'title': 'Bulletin',
+              'durationSec': 83,
+              'width': 1280,
+              'height': 720,
+              'fps': 25,
+              'codec': 'h264',
+              'size': 12345678,
+            },
+            'not-an-object',
+          ],
+          'storage': {
+            'usedBytes': 12345678,
+            'quotaBytes': 150000000000,
+            'freeBytes': 149987654322,
+          },
+        });
+        server.route('DELETE', '/api/media/media-1', json: {
+          'success': true,
+          'message': 'Media deleted.',
+        });
+        server.route('GET', '/api/broadcast/preview',
+            bytes: [0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02],
+            headers: {
+              'X-Preview-At': '2026-12-01T10:00:00.000Z',
+              'X-Preview-State': 'live',
+            });
       });
 
       test('endpoint() builds the URL from AppConfig', () {
@@ -413,6 +449,110 @@ void main() {
         expect(results['broadcast']['error'], contains('status down'));
         expect(results['destinations']['success'], false);
         expect(results['destinations']['error'], contains('destinations down'));
+      });
+
+      test('v1.0.2: delete sends DELETE with auth headers', () async {
+        final result = await api.delete('/api/media/media-1');
+        expect(result['success'], true);
+        final request = server.requests.single;
+        expect(request.method, 'DELETE');
+        expect(request.path, '/api/media/media-1');
+        expect(request.headers['authorization'], 'Bearer test-token-123');
+      });
+
+      test('v1.0.2: a 401 throws CloudHttpException carrying the '
+          'status code (auth maps on the code, not the text)',
+          () async {
+        server.route('GET', '/api/test',
+            status: 401, json: {'success': false, 'error': 'Invalid token'});
+        try {
+          await api.get('/api/test');
+          fail('expected a CloudHttpException');
+        } on CloudHttpException catch (e) {
+          expect(e.statusCode, 401);
+          expect(e.message, 'Invalid token');
+        }
+      });
+
+      test('v1.0.2: a 403 throws CloudHttpException carrying the '
+          'status code', () async {
+        server.route('POST', '/api/test',
+            status: 403,
+            json: {'success': false, 'error': 'Read-only token'});
+        try {
+          await api.post('/api/test');
+          fail('expected a CloudHttpException');
+        } on CloudHttpException catch (e) {
+          expect(e.statusCode, 403);
+          expect(e.message, 'Read-only token');
+        }
+      });
+
+      test('v1.0.2: BroadcastService.getPreview returns the JPEG '
+          'bytes + timestamp + state headers', () async {
+        final preview = await broadcast.getPreview();
+        expect(preview.bytes, [0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02]);
+        expect(preview.capturedAt, '2026-12-01T10:00:00.000Z');
+        expect(preview.state, 'live');
+        final request = server.requests.single;
+        expect(request.method, 'GET');
+        expect(request.path, '/api/broadcast/preview');
+        expect(request.headers['authorization'], 'Bearer test-token-123');
+      });
+
+      test('v1.0.2: getPreview throws CloudHttpException on the '
+          'server 503 (no frame) — never a fake frame', () async {
+        server.route('GET', '/api/broadcast/preview',
+            status: 503, json: {'error': 'no frame available'});
+        try {
+          await broadcast.getPreview();
+          fail('expected a CloudHttpException');
+        } on CloudHttpException catch (e) {
+          expect(e.statusCode, 503);
+          expect(e.message, 'no frame available');
+        }
+      });
+
+      test('v1.0.2: CloudMediaService.getMediaLibrary returns the '
+          'media with durations + the storage usage, skipping '
+          'non-object entries', () async {
+        final library = await media.getMediaLibrary();
+        expect(library.media, hasLength(1));
+        final item = library.media.single;
+        expect(item['id'], 'media-1');
+        expect(item['durationSec'], 83);
+        expect(item['width'], 1280);
+        expect(item['fps'], 25);
+        expect(item['codec'], 'h264');
+        expect(library.storage?['usedBytes'], 12345678);
+        expect(library.storage?['quotaBytes'], 150000000000);
+        expect(library.storage?['freeBytes'], 149987654322);
+      });
+
+      test('v1.0.2: CloudMediaService.deleteMedia calls DELETE '
+          '/api/media/:id', () async {
+        await media.deleteMedia('media-1');
+        final request = server.requests.single;
+        expect(request.method, 'DELETE');
+        expect(request.path, '/api/media/media-1');
+      });
+
+      test('v1.0.2: deleteMedia maps a 409 in_playlist to '
+          'MediaInPlaylistException', () async {
+        server.route('DELETE', '/api/media/media-1',
+            status: 409, json: {'error': 'in_playlist'});
+        await expectLater(
+          media.deleteMedia('media-1'),
+          throwsA(isA<MediaInPlaylistException>()),
+        );
+      });
+
+      test('v1.0.2: formatDurationSec formats m:ss and unknowns '
+          'as —', () {
+        expect(CloudMediaService.formatDurationSec(83), '1:23');
+        expect(CloudMediaService.formatDurationSec(0), '0:00');
+        expect(CloudMediaService.formatDurationSec(3600), '60:00');
+        expect(CloudMediaService.formatDurationSec(null), '—');
       });
     },
     // The live group needs the dart-define; without it every call throws

@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
+import '../config/app_config.dart';
 import '../engines/breaking_news_engine.dart';
 import '../engines/playlist_engine.dart';
 import '../models/news_video.dart';
 import '../services/broadcast_service.dart';
 import '../services/cloud_error.dart';
 import '../services/graphics_service.dart';
+import '../widgets/live_preview_box.dart';
 
 class BreakingNewsScreen extends StatefulWidget {
   final PlaylistEngine playlistEngine;
@@ -91,6 +93,10 @@ class _BreakingNewsScreenState
   @override
   Widget build(BuildContext context) {
     final controller = _engine.controller;
+    // Cloud mode = a broadcast service is wired AND a server is
+    // configured (same gate as the engine, contract §3.6).
+    final isCloudMode = widget.broadcastService != null &&
+        AppConfig.isConfigured;
 
     return Scaffold(
       backgroundColor: const Color(0xFF10131B),
@@ -167,13 +173,20 @@ class _BreakingNewsScreenState
             child: Container(
               color: Colors.black,
               alignment: Alignment.center,
-              child: controller != null &&
-                      controller.value.isInitialized
-                  ? VideoPlayer(controller)
-                  : const Text(
-                      'BREAKING NEWS PREVIEW',
-                      style: TextStyle(color: Colors.white70),
-                    ),
+              // Cloud mode (v1.0.2 contract §3): the local player is
+              // null here, so the preview comes from the same live
+              // preview endpoint as the Dashboard.
+              child: isCloudMode
+                  ? LivePreviewBox(
+                      service: widget.broadcastService,
+                      polling: true,
+                    )
+                  : controller != null && controller.value.isInitialized
+                      ? VideoPlayer(controller)
+                      : const Text(
+                          'BREAKING NEWS PREVIEW',
+                          style: TextStyle(color: Colors.white70),
+                        ),
             ),
           ),
           const SizedBox(height: 14),
@@ -195,6 +208,13 @@ class _BreakingNewsScreenState
             Text(
               _engine.error!,
               style: const TextStyle(color: Colors.redAccent),
+            ),
+          // Resume point after a stop (v1.0.2 contract §7):
+          // where the playlist picks up again.
+          if (_engine.resumeLabel != null)
+            Text(
+              _engine.resumeLabel!,
+              style: const TextStyle(color: Colors.greenAccent),
             ),
           const SizedBox(height: 20),
           ElevatedButton.icon(

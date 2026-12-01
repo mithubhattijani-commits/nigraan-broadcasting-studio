@@ -37,10 +37,15 @@ cp .env.example .env
 Edit `.env` (never commit it, never share it):
 
 ```bash
-# Generate a strong token (at least 32 characters):
+# Generate two strong tokens (at least 32 characters each):
 #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 PORT=3000
-API_TOKEN=<paste the generated token here>
+# Bind localhost only (v1.0.2 default) — nginx is the only way in.
+HOST=127.0.0.1
+# Trust X-Forwarded-For from the nginx proxy only when true.
+TRUST_PROXY=false
+API_TOKEN_OPERATOR=<paste the generated operator token here>
+API_TOKEN_READONLY=<paste the generated read-only token here>
 FFMPEG_PATH=ffmpeg
 FFPROBE_PATH=ffprobe
 
@@ -51,6 +56,18 @@ YOUTUBE_RTMPS_URL=rtmps://<youtube-server>/<youtube-stream-key>
 
 # Urdu-capable font installed on the cloud server
 GRAPHICS_FONT_PATH=/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf
+
+# Media storage quota in MB (v1.0.2, default 150000 ≈ 150 GB).
+# Uploads are refused with 413 at ≥90% of quota, under 5 GB disk
+# free, or when a single upload would exceed the quota.
+MEDIA_QUOTA_MB=150000
+
+# Failure alerts (v1.0.2, optional — empty = alerts off). ntfy.sh
+# needs no account: pick a topic name and subscribe to it in the
+# ntfy app (or at https://ntfy.sh/<topic>). The webhook receives the
+# same alert as JSON { title, message, severity, at }.
+ALERT_NTFY_TOPIC=
+ALERT_WEBHOOK_URL=
 
 # YouTube privacy (v1.0.1, optional). All three enable privacy
 # control via the YouTube Live Streaming API; without them the stream
@@ -65,12 +82,21 @@ FACEBOOK_PAGE_ID=
 FACEBOOK_PAGE_ACCESS_TOKEN=
 ```
 
-`FACEBOOK_RTMPS_URL`, `YOUTUBE_RTMPS_URL`, `API_TOKEN` and the five
-privacy tokens above are secrets. They never appear in any API
-response or log — the server scrubs them (full URL, hostname, and
-stream-key segment for the publishing URLs; the token values
-themselves for the five privacy tokens) before storing or returning
-FFmpeg output. Keep them out of screenshots, chat, and git.
+`FACEBOOK_RTMPS_URL`, `YOUTUBE_RTMPS_URL`, `API_TOKEN_OPERATOR`,
+`API_TOKEN_READONLY` and the five privacy tokens above are secrets.
+They never appear in any API response or log — the server scrubs them
+(full URL, hostname, and stream-key segment for the publishing URLs;
+the token values themselves for the two API tokens and the five
+privacy tokens) before storing or returning FFmpeg output. Keep them
+out of screenshots, chat, and git.
+
+**Migrating from v1.0.1:** the old single `API_TOKEN` is IGNORED in
+v1.0.2 — it grants nothing and the server will not start without the
+two new tokens. Generate two fresh tokens, set
+`API_TOKEN_OPERATOR` (full control) and `API_TOKEN_READONLY`
+(GET-only) in `.env`, and update the app's Settings with the right
+token for its role. There is no migration path for the old token —
+it must be replaced.
 
 **Logo:** copy the Nigraan TV logo to `assets/nigraan_logo.png`
 before the first broadcast (it is overlaid top-right). If the file
@@ -95,13 +121,24 @@ EnvironmentFile=/home/nigraan/nigraan-broadcasting-studio/nigraan-cloud-engine/.
 ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=5
+# Rate-limit restarts: a persistent startup failure (e.g. bad .env)
+# must not loop forever. systemd stops trying after 5 restarts in
+# 60 s (audit 1.74); the failure is then visible in
+# `systemctl status` instead of churning the log.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 # Never restart FFmpeg in a tight loop from inside the app; systemd
 # restarts the whole backend if it crashes (see server.js notes).
 # Crash recovery: if the server was SIGKILLed, its FFmpeg child can
 # survive as an orphan and keep streaming. On startup the server
-# kills any FFmpeg referencing its own playlist file, so a systemd
-# restart can never produce duplicate streams. A restart never
-# auto-resumes a broadcast (status after reboot is always offline).
+# kills any FFmpeg referencing its own playlist file — BOTH the
+# playlist list and the breaking list — so a systemd restart can
+# never produce duplicate streams.
+# Auto-resume (v1.0.2): a broadcast that was running when the VPS
+# reboots or the process crashes IS resumed automatically on the
+# next start (from data/broadcast-state.json, at the exact item +
+# offset; max 5 attempts with backoff, then error + alert). Only an
+# explicit API stop prevents the resume.
 
 [Install]
 WantedBy=multi-user.target
@@ -115,10 +152,12 @@ sudo systemctl status nigraan-cloud-engine
 sudo journalctl -u nigraan-cloud-engine -f   # live logs
 ```
 
-Note: a broadcast that was running when the VPS reboots does NOT
-auto-resume. The operator (or the Flutter app) must start it again via
-`POST /api/broadcast/start`. Media and playlist survive the reboot —
-they are stored in `data/` on persistent disk.
+Note: a broadcast that was running when the VPS reboots IS
+auto-resumed (v1.0.2) — the engine restarts it from
+`data/broadcast-state.json` at the exact item + offset. Media and
+playlist survive the reboot — they are stored in `data/` on
+persistent disk. Only an explicit `POST /api/broadcast/stop`
+prevents the resume.
 
 ## 4. nginx reverse proxy + HTTPS
 
@@ -164,12 +203,14 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo certbot --nginx -d stream.nigraantv.xyz   # free Let's Encrypt cert
 ```
 
-The app trusts one proxy (`app.set('trust proxy', 1)`) so rate limiting
-sees the real client IP from `X-Forwarded-For`. Do not expose the app
-port directly to the internet — bind it to localhost only in production
-by running behind nginx as above (the app listens on 0.0.0.0 for the
-local test setup; on the VPS, firewall the port with
-`sudo ufw deny 3000` or bind via an env-controlled host).
+The app trusts one proxy (`app.set('trust proxy', 1)`) only when
+`TRUST_PROXY=true` is set in `.env` — otherwise a direct client
+could spoof `X-Forwarded-For` and defeat the rate limiters. Do not
+expose the app port directly to the internet: the app binds
+`127.0.0.1` by default (`HOST` env) and is reachable only through
+nginx. The old `ufw deny 3000` step is no longer the thing the
+security depends on, but keep the firewall closed anyway (`ufw`
+allows only 22/80/443).
 
 ## 5. Persistent disk layout
 
@@ -181,6 +222,7 @@ nigraan-cloud-engine/
 ├── data/
 │   ├── media.json          # media library (survives restarts)
 │   ├── playlist.json       # playlist (survives restarts)
+│   ├── broadcast-state.json # wasLive + playlist + item + offset (v1.0.2 auto-resume)
 │   ├── ffmpeg-playlist.txt # generated at broadcast start
 │   ├── ffmpeg-breaking.txt # generated at breaking start
 │   ├── graphics/
@@ -201,16 +243,33 @@ nigraan-cloud-engine/
   (`data/graphics/reporter.json`) — both live inside `data/` and are
   backed up with it.
 - The `data/videos/` folder grows with uploads; check disk usage
-  regularly (`df -h`, `du -sh data/videos`). Delete unneeded videos
-  from disk and remove their entries from `data/media.json` while the
-  server is stopped.
+  regularly (`df -h`, `du -sh data/videos`). The server enforces a
+  quota (`MEDIA_QUOTA_MB`, default 150000) and refuses uploads with
+  413 at ≥90% of quota or under 5 GB disk free — but delete
+  unneeded videos through the API (`DELETE /api/media/:id`, 409
+  while in the playlist) instead of hand-editing `data/media.json`
+  while the server is stopped. A corrupt `media.json` /
+  `playlist.json` is now recovered from its `.bak` (or preserved as
+  `.bak`) instead of silently resetting to empty.
 
 ## 6. Environment variables
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
 | `PORT` | no | `3000` | HTTP port the app listens on |
-| `API_TOKEN` | yes | — | Min 32 chars. Server refuses to start without it |
+| `HOST` | no | `127.0.0.1` | Bind address — localhost by default, behind nginx |
+| `TRUST_PROXY` | no | `false` | Set `true` only behind the nginx proxy; otherwise `X-Forwarded-For` is not trusted |
+| `API_TOKEN_OPERATOR` | yes | — | Min 32 chars. Full control. Server refuses to start without it |
+| `API_TOKEN_READONLY` | yes | — | Min 32 chars. GET-only. Server refuses to start without it |
+| `MEDIA_QUOTA_MB` | no | `150000` | Media storage quota in MB; uploads refused with 413 at ≥90% or over-quota |
+| `DISK_FREE_MIN_MB` | no | `5120` | Minimum disk free space in MB; uploads refused with 413 below it |
+| `MEDIA_MAX_UPLOAD_BYTES` | no | `2147483648` (2 GB) | Single-upload cap; oversize uploads return 413 |
+| `ALERT_NTFY_TOPIC` | no | — (off) | ntfy.sh topic for failure alerts (no account needed) |
+| `ALERT_WEBHOOK_URL` | no | — (off) | Generic webhook URL for the same failure alerts (JSON) |
+| `DEST_MAX_FAILURES` | no | `6` | Failed FIFO recoveries before a destination is declared dead + detached |
+| `DEST_REATTACH_MS` | no | `300000` (5 min) | How often a dead destination is retried |
+| `AUTO_RESUME_MAX_ATTEMPTS` | no | `5` | Auto-resume attempts after a crash before giving up + alerting |
+| `AUTO_RESUME_BACKOFF_MS` | no | `5000` | Base backoff between auto-resume attempts (doubles each time, capped at 60 s) |
 | `FACEBOOK_RTMPS_URL` | yes (for broadcast) | — | Full RTMPS publish URL incl. stream key |
 | `YOUTUBE_RTMPS_URL` | yes (for broadcast) | — | Full RTMPS publish URL incl. stream key |
 | `FFMPEG_PATH` | no | `ffmpeg` | Path to the ffmpeg binary |
@@ -239,7 +298,10 @@ curl http://127.0.0.1:3000/health
 ## 8. Monitoring
 
 - Health: `curl https://stream.nigraantv.xyz/health`
-  → `{"success":true,"service":"Nigraan Cloud Engine","status":"available"}`
+  → `{"success":true,"service":"Nigraan Cloud Engine","status":"available","broadcastState":"live"}`
+  (`broadcastState` is `"live"` | `"sending"` | `"error"` |
+  `"offline"` — `"error"` / `"offline"` means the broadcast is
+  down even though the service is up).
 - Broadcast: `GET /api/broadcast/status` with the Bearer token.
   Status is honest: `starting` → `sending` → `live` only when
   FFmpeg is writing frames into the tee muxer, `error` with the real
@@ -251,8 +313,10 @@ curl http://127.0.0.1:3000/health
 
 ## 9. Security checklist (production)
 
-- [ ] `.env` exists, strong random `API_TOKEN` (64 hex chars), never in git
-- [ ] Port 3000 not reachable from the internet (nginx only)
+- [ ] `.env` exists, strong random `API_TOKEN_OPERATOR` and
+  `API_TOKEN_READONLY` (64 hex chars each), never in git
+- [ ] Port 3000 not reachable from the internet (nginx only; the
+  app binds `127.0.0.1` by default)
 - [ ] HTTPS via certbot, cert auto-renewal enabled
 - [ ] `data/` on persistent disk, backed up
 - [ ] `ufw` allows only 22/80/443
@@ -287,7 +351,9 @@ curl http://127.0.0.1:3000/health
   `data/graphics/reporter.json`. Both are inside `data/` and covered
   by the backup in §5.
 - Breaking news interrupts the playlist loop and resumes it from the
-  top when the breaking run finishes (exit 0) or is stopped.
+  top when the breaking run finishes (exit 0) or is stopped. (v1.0.2
+  supersedes this: the resume is now at the exact interrupted item +
+  offset.)
 - Broadcast start accepts optional `privacy`; YouTube privacy is
   applied via the Live Streaming API when the three
   `YOUTUBE_OAUTH_*` tokens are set, before FFmpeg spawns. Facebook
@@ -299,3 +365,35 @@ curl http://127.0.0.1:3000/health
   writes them into the server `.env` on the VM when the VM is
   created. Until then every start returns the "not configured"
   privacy message and the stream still starts.
+
+## 12. v1.0.2 — implemented (P0 fixes)
+
+- **Two tokens:** `API_TOKEN_OPERATOR` + `API_TOKEN_READONLY`
+  (each ≥32 chars, both required). The old single `API_TOKEN` is
+  ignored — generate two fresh tokens when upgrading.
+- **Bind + proxy:** `HOST` defaults to `127.0.0.1`; `TRUST_PROXY`
+  is `1` only when `TRUST_PROXY=true`.
+- **Per-destination health:** status/destinations report each
+  platform separately; a dead destination is detached (encode
+  respawned without it) and retried every 5 minutes.
+- **Live preview:** `GET /api/broadcast/preview` (one JPEG, cached
+  5 s; `503` when no frame can be produced).
+- **Failure alerts:** `ALERT_NTFY_TOPIC` (ntfy.sh) and/or
+  `ALERT_WEBHOOK_URL`; 1 alert per 5 min per kind.
+- **Auto-resume:** `data/broadcast-state.json` persists the live
+  state; a crash/reboot resumes the broadcast at the exact item +
+  offset (max 5 attempts, then `error` + alert). Only an explicit
+  API stop prevents the resume. systemd unit has explicit
+  `StartLimitIntervalSec=60` / `StartLimitBurst=5`.
+- **Media delete + quota:** `DELETE /api/media/:id` (409 while in
+  the playlist); `MEDIA_QUOTA_MB` (default 150000); 413 refusals at
+  ≥90% quota, < 5 GB disk free, or over-quota; oversize uploads are
+  413. Corrupt `media.json` / `playlist.json` recovers from `.bak`.
+- **Exact breaking resume:** resume at the exact item + offset
+  (`-ss`); `resumePosition` in the breaking status.
+- **Normalisation:** ffprobe metadata stored at upload; every clip
+  normalised to 1280×720 / 25 fps / yuv420p / AAC stereo in the
+  single encode.
+- **YouTube privacy calls** time out after 10 s each; the
+  double-start race is closed (stop during starting → 409
+  `{error:"starting"}`); the orphan sweep covers the breaking child.

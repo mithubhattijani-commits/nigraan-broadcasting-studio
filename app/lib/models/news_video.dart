@@ -14,6 +14,15 @@ class NewsVideo {
   final int fileSize;
   final DateTime createdAt;
 
+  /// Server media fields (v1.0.2 contract §9): ffprobe values the
+  /// server stores at upload. Null on local-only records that were
+  /// never probed by the server.
+  final double? durationSec;
+  final int? width;
+  final int? height;
+  final double? fps;
+  final String? codec;
+
   const NewsVideo({
     required this.id,
     required this.title,
@@ -24,6 +33,11 @@ class NewsVideo {
     this.cloudMediaId,
     required this.fileSize,
     required this.createdAt,
+    this.durationSec,
+    this.width,
+    this.height,
+    this.fps,
+    this.codec,
   });
 
   NewsVideo copyWith({
@@ -32,6 +46,11 @@ class NewsVideo {
     String? description,
     String? cloudUrl,
     String? cloudMediaId,
+    double? durationSec,
+    int? width,
+    int? height,
+    double? fps,
+    String? codec,
   }) {
     return NewsVideo(
       id: id,
@@ -43,6 +62,11 @@ class NewsVideo {
       cloudMediaId: cloudMediaId ?? this.cloudMediaId,
       fileSize: fileSize,
       createdAt: createdAt,
+      durationSec: durationSec ?? this.durationSec,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      fps: fps ?? this.fps,
+      codec: codec ?? this.codec,
     );
   }
 
@@ -56,19 +80,45 @@ class NewsVideo {
     'cloudMediaId': cloudMediaId,
     'fileSize': fileSize,
     'createdAt': createdAt.toIso8601String(),
+    'durationSec': durationSec,
+    'width': width,
+    'height': height,
+    'fps': fps,
+    'codec': codec,
   };
 
+  /// Parses a stored record defensively (audit 1.8): every field
+  /// has null/type/default handling, so one legacy, hand-edited or
+  /// partially-written record can never crash the Library or the
+  /// playlist load. Unknown/mistyped values fall back to defaults;
+  /// callers that must skip a bad entry do that in
+  /// [MediaLibraryService] instead.
+  ///
+  /// Note: numeric fields check `is num` first — a plain
+  /// `as num?` cast THROWS when the value is a String.
   factory NewsVideo.fromJson(Map<String, dynamic> json) {
     return NewsVideo(
-      id: json['id'],
-      title: json['title'],
-      category: json['category'],
-      description: json['description'] ?? '',
-      filePath: json['filePath'],
-      cloudUrl: json['cloudUrl'],
-      cloudMediaId: json['cloudMediaId'] as String?,
-      fileSize: json['fileSize'] ?? 0,
-      createdAt: DateTime.parse(json['createdAt']),
+      id: json['id']?.toString() ?? '',
+      title: json['title']?.toString() ?? '',
+      category: json['category']?.toString() ?? '',
+      description: json['description']?.toString() ?? '',
+      filePath: json['filePath']?.toString() ?? '',
+      cloudUrl: json['cloudUrl']?.toString(),
+      cloudMediaId: json['cloudMediaId']?.toString(),
+      fileSize:
+          json['fileSize'] is num ? (json['fileSize'] as num).toInt() : 0,
+      createdAt: DateTime.tryParse(
+            json['createdAt']?.toString() ?? '',
+          ) ??
+          DateTime.fromMillisecondsSinceEpoch(0),
+      durationSec: json['durationSec'] is num
+          ? (json['durationSec'] as num).toDouble()
+          : null,
+      width: json['width'] is num ? (json['width'] as num).toInt() : null,
+      height:
+          json['height'] is num ? (json['height'] as num).toInt() : null,
+      fps: json['fps'] is num ? (json['fps'] as num).toDouble() : null,
+      codec: json['codec']?.toString(),
     );
   }
 }

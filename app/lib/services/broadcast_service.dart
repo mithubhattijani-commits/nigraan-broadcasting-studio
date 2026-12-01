@@ -31,6 +31,15 @@ class BroadcastService {
     return api.get('/health');
   }
 
+  /// Live preview snapshot (v1.0.2 contract §3): GET
+  /// /api/broadcast/preview returns the current program output as
+  /// a JPEG, with `X-Preview-At` / `X-Preview-State` headers.
+  /// Throws on 503 (no frame can be produced) — the caller shows
+  /// that honest error, never a stale picture.
+  Future<BroadcastPreview> getPreview() async {
+    return api.getBytes('/api/broadcast/preview');
+  }
+
   /// Starts breaking news on the live stream (v1.0.1, contract
   /// §3.2): `mediaIds` are server media-library ids (1–10),
   /// `introMediaId` is played once first (null = no intro),

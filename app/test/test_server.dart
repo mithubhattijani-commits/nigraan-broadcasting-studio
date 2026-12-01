@@ -22,11 +22,18 @@ class RecordedRequest {
 }
 
 class _Route {
-  _Route({required this.status, this.json, this.raw});
+  _Route({required this.status, this.json, this.raw, this.bytes, this.headers});
 
   final int status;
   final Map<String, dynamic>? json;
   final String? raw;
+
+  /// Raw response bytes (e.g. a preview JPEG) — takes precedence
+  /// over [json]/[raw].
+  final List<int>? bytes;
+
+  /// Extra response headers (e.g. X-Preview-At / X-Preview-State).
+  final Map<String, String>? headers;
 }
 
 class TestServer {
@@ -83,8 +90,15 @@ class TestServer {
       }
       request.response
         ..statusCode = route.status
-        ..headers.contentType = ContentType.json
-        ..write(route.raw ?? jsonEncode(route.json ?? {}));
+        ..headers.contentType = ContentType.json;
+      route.headers?.forEach((name, value) {
+        request.response.headers.set(name, value);
+      });
+      if (route.bytes != null) {
+        request.response.add(route.bytes!);
+      } else {
+        request.response.write(route.raw ?? jsonEncode(route.json ?? {}));
+      }
       await request.response.close();
     });
     return testServer;
@@ -92,8 +106,18 @@ class TestServer {
 
   /// Stubs one method+path. Later calls replace earlier ones.
   void route(String method, String path,
-      {int status = 200, Map<String, dynamic>? json, String? raw}) {
-    _routes['$method $path'] = _Route(status: status, json: json, raw: raw);
+      {int status = 200,
+      Map<String, dynamic>? json,
+      String? raw,
+      List<int>? bytes,
+      Map<String, String>? headers}) {
+    _routes['$method $path'] = _Route(
+      status: status,
+      json: json,
+      raw: raw,
+      bytes: bytes,
+      headers: headers,
+    );
   }
 
   void clearRoutes() => _routes.clear();

@@ -479,10 +479,18 @@ function probeImage(buffer) {
 // Probe the playlist frame size with ffprobe from the first playlist
 // item at broadcast start; falls back to the 1280×720 reference frame
 // when the probe fails (no file, ffprobe missing, unparseable output).
+// Cached per file (audit 1.37): the sync ffprobe call runs at most
+// once per file per process, never on every start/resume.
+const frameSizeCache = new Map();
+
 function probeFrameSize(frameSourcePath) {
   const fallback = { width: 1280, height: 720 };
   if (!frameSourcePath || !fs.existsSync(frameSourcePath)) return fallback;
 
+  const cached = frameSizeCache.get(frameSourcePath);
+  if (cached) return cached;
+
+  let result = fallback;
   try {
     const ffprobe = process.env.FFPROBE_PATH || 'ffprobe';
     const out = execFileSync(
@@ -500,11 +508,12 @@ function probeFrameSize(frameSourcePath) {
     const [width, height] = out.split(',').map(Number);
     if (Number.isInteger(width) && width > 0 &&
         Number.isInteger(height) && height > 0) {
-      return { width, height };
+      result = { width, height };
     }
   } catch {}
 
-  return fallback;
+  frameSizeCache.set(frameSourcePath, result);
+  return result;
 }
 
 function getGraphicsArgs(frameSourcePath) {
@@ -549,6 +558,23 @@ function getGraphicsArgs(frameSourcePath) {
 
   const filters = [];
 
+  // Input normalisation (v1.0.2 contract §9): every clip is forced
+  // onto the broadcast spec — 1280×720, 25 fps, yuv420p — inside the
+  // single encode, no second pass. Per-clip input-side filters are
+  // impossible with the concat demuxer (it yields ONE stream), so the
+  // normalisation runs once on the concatenated stream: scale/pad
+  // (letterbox, never stretch) + fps=25 + format=yuv420p, before any
+  // graphics filter. Audio is normalised separately in server.js
+  // (-af aresample=48000,aformat=channel_layouts=stereo) because an
+  // audio branch inside the complex graph fails when the first clip
+  // has no audio stream. This also fixes audit 1.36: the overlay
+  // geometry below is now always computed against a true 1280×720
+  // frame, whatever the source clips are.
+  filters.push(
+    "scale=1280:720:force_original_aspect_ratio=decrease," +
+    "pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p"
+  );
+
   // Bottom ticker background and scrolling Urdu text.
   // NOTE (bug fix): in drawbox, w/h are the BOX's own dimensions, not
   // the frame — `w=w` fails to evaluate and `y=h-72` lands at the top.
@@ -578,13 +604,26 @@ function getGraphicsArgs(frameSourcePath) {
   // as the photo, flush below it, height 42.
   let reporterGeometry = null;
   if (photoShown) {
-    const { width: frameW, height: frameH } = probeFrameSize(frameSourcePath);
+    // Geometry is computed against the NORMALISED frame (1280×720,
+    // see the normalisation filter above), not the probed source
+    // size: after normalisation every clip is 1280×720, so a probe
+    // of the first clip (e.g. 640×360) would misplace the overlay
+    // on the normalised stream (audit 1.36). probeFrameSize is kept
+    // exported for callers that need the source size.
+    const frameW = 1280;
+    const frameH = 720;
     const scale = settings.scale;
     const photoW = Math.round(frameW * (232 / 1280) * scale);
     const photoH = Math.round(frameH * (251 / 720) * scale);
     const photoX = Math.round(frameW * settings.position.x);
     const photoY = Math.round(frameH * settings.position.y);
-    const plateH = Math.round(frameW * (28 / 720) * 0.85 * scale);
+    // Plate height is a fraction of the FRAME HEIGHT (audit 1.35):
+    // 42/720 of frameH, so the plate is 42 px at 720p and 63 px at
+    // 1080p. The old formula used frameW with a compensating factor
+    // (28/720*0.85), which accidentally gave 42 px at 16:9 but 48 px
+    // on a 1440×1080 source (where 63 px is correct) and was wildly
+    // off for vertical sources.
+    const plateH = Math.round(frameH * (42 / 720) * scale);
     const plateX = photoX;
     const plateY = photoY + photoH;
     reporterGeometry = {

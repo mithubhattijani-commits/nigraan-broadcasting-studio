@@ -25,7 +25,9 @@ import '../config/app_config.dart';
 import '../models/reporter_settings.dart';
 import '../news/element_override.dart';
 import '../news/reporter_overlay.dart';
+import 'cloud_error.dart';
 import 'logo_key_service.dart';
+import 'multipart_upload.dart';
 
 class ReporterService {
   ReporterService({
@@ -118,20 +120,31 @@ class ReporterService {
   /// non-2xx, and when the response has no `photo.fileName`.
   /// A timeout surfaces as-is — the caller maps it to the
   /// friendly message (contract §5), never retries silently.
-  Future<ReporterPhotoMeta> uploadPhoto(File file, {String? name}) async {
+  ///
+  /// v1.0.2 (audit 1.4): the send uses the 10 min per-upload
+  /// timeout with byte progress ([onProgress]) and a cancellable
+  /// [upload] — the 30 s request timeout never applies here.
+  Future<ReporterPhotoMeta> uploadPhoto(
+    File file, {
+    String? name,
+    UploadProgressCallback? onProgress,
+    MultipartUpload? upload,
+  }) async {
     if (!AppConfig.isConfigured) {
       throw Exception('Cloud server URL is not configured.');
     }
     final uri = Uri.parse('$baseUrl/api/graphics/reporter/photo');
-    final request = http.MultipartRequest('POST', uri);
-    request.headers.addAll(await getAuthHeaders());
-    if (name != null && name.isNotEmpty) {
-      request.fields['name'] = name;
-    }
-    request.files.add(await http.MultipartFile.fromPath('photo', file.path));
-    final streamed =
-        await request.send().timeout(AppConfig.requestTimeout);
-    final response = await http.Response.fromStream(streamed);
+    final sender = upload ?? MultipartUpload();
+    final response = await sender.send(
+      uri: uri,
+      headers: await getAuthHeaders(),
+      fields: {
+        if (name != null && name.isNotEmpty) 'name': name,
+      },
+      fileField: 'photo',
+      file: file,
+      onProgress: onProgress,
+    );
     dynamic decoded;
     try {
       decoded = jsonDecode(response.body);
@@ -143,7 +156,8 @@ class ReporterService {
           ? decoded['message']?.toString() ??
               decoded['error']?.toString()
           : null;
-      throw Exception(
+      throw CloudHttpException(
+        response.statusCode,
         message ?? 'Upload failed (${response.statusCode}).',
       );
     }

@@ -41,6 +41,18 @@ function logError(message) {
   console.error(`[youtube-privacy] ${scrubYouTubeSecrets(message)}`);
 }
 
+// Every YouTube API call gets a 10 s timeout (v1.0.2 contract §8 /
+// audit 1.12): a hung Google API must never stall a broadcast start
+// indefinitely, and it widens the double-start race window.
+const YOUTUBE_CALL_TIMEOUT_MS = 10000;
+
+async function timedFetch(fetchFn, url, options = {}) {
+  return fetchFn(url, {
+    ...options,
+    signal: AbortSignal.timeout(YOUTUBE_CALL_TIMEOUT_MS)
+  });
+}
+
 async function applyYouTubePrivacy({ privacy, youtubeRtmpsUrl, fetchImpl }) {
   const clientId = process.env.YOUTUBE_OAUTH_CLIENT_ID;
   const clientSecret = process.env.YOUTUBE_OAUTH_CLIENT_SECRET;
@@ -58,7 +70,7 @@ async function applyYouTubePrivacy({ privacy, youtubeRtmpsUrl, fetchImpl }) {
 
   try {
     // 1. Mint an access token from the refresh token.
-    const tokenRes = await fetchFn(YOUTUBE_OAUTH_TOKEN_URL, {
+    const tokenRes = await timedFetch(fetchFn, YOUTUBE_OAUTH_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -94,7 +106,8 @@ async function applyYouTubePrivacy({ privacy, youtubeRtmpsUrl, fetchImpl }) {
       return { applied: false, reason: 'broadcast_not_found' };
     }
 
-    const listRes = await fetchFn(
+    const listRes = await timedFetch(
+      fetchFn,
       `${YOUTUBE_API_BASE_URL}/youtube/v3/liveStreams?part=id,snippet&mine=true&maxResults=50`,
       { headers: authHeaders }
     );
@@ -118,7 +131,8 @@ async function applyYouTubePrivacy({ privacy, youtubeRtmpsUrl, fetchImpl }) {
     }
 
     // 3. Create the broadcast with the requested privacy.
-    const insertRes = await fetchFn(
+    const insertRes = await timedFetch(
+      fetchFn,
       `${YOUTUBE_API_BASE_URL}/youtube/v3/liveBroadcasts?part=id,snippet,status`,
       {
         method: 'POST',
@@ -141,7 +155,8 @@ async function applyYouTubePrivacy({ privacy, youtubeRtmpsUrl, fetchImpl }) {
     const broadcast = await insertRes.json();
 
     // 4. Bind the broadcast to the ingest stream.
-    const bindRes = await fetchFn(
+    const bindRes = await timedFetch(
+      fetchFn,
       `${YOUTUBE_API_BASE_URL}/youtube/v3/liveBroadcasts/bind` +
         `?id=${encodeURIComponent(broadcast.id)}` +
         `&streamId=${encodeURIComponent(stream.id)}` +

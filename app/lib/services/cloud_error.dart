@@ -1,4 +1,4 @@
-/// Friendly cloud errors (v1.0.1, contract §5).
+/// Friendly cloud errors (v1.0.1, contract §5; v1.0.2 contract §8/§14).
 ///
 /// When the server is not reachable the app shows one of these
 /// plain-language messages instead of a raw exception. Pure function,
@@ -9,6 +9,21 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+
+/// An HTTP failure from the cloud server, carrying the status code
+/// with the message (v1.0.2). Auth mapping MUST match on
+/// [statusCode], never on the message string (audit 1.34): a 401 is
+/// a wrong token and a 403 is a read-only token, whatever words the
+/// server used.
+class CloudHttpException implements Exception {
+  CloudHttpException(this.statusCode, this.message);
+
+  final int statusCode;
+  final String message;
+
+  @override
+  String toString() => 'Exception: $message';
+}
 
 /// Maps any cloud-call failure to the message the UI shows verbatim.
 String friendlyCloudError(Object error) {
@@ -36,7 +51,22 @@ String friendlyCloudError(Object error) {
         'and try again.';
   }
 
-  // Wrong token.
+  // Auth failures map on the STATUS CODE (v1.0.2, audit 1.34),
+  // never on the message text: a 401 is a wrong token, a 403 is a
+  // read-only token that cannot do this action.
+  if (error is CloudHttpException) {
+    if (error.statusCode == 401) {
+      return 'Wrong API token — check the token in Settings.';
+    }
+    if (error.statusCode == 403) {
+      return 'This token is read-only — it can view the stream but '
+          'cannot start, stop or change anything. Use an operator '
+          'token in Settings.';
+    }
+  }
+
+  // Wrong token (legacy string path, kept for pre-v1.0.2 servers
+  // whose errors arrive without a status code).
   if (text.contains('Unauthorized')) {
     return 'Wrong API token — check the token in Settings.';
   }
@@ -55,9 +85,14 @@ String friendlyCloudError(Object error) {
 }
 
 /// The human-readable part of an error: strips the `Exception: `
-/// prefix that Dart adds to `Exception('…').toString()`.
+/// / `FormatException: ` prefix that Dart adds to
+/// `Exception('…').toString()` / `FormatException('…').toString()`,
+/// so a JSON-decode failure never surfaces raw to the user
+/// (audit 1.34).
 String _messageOf(Object error) {
   final raw = error.toString();
-  const prefix = 'Exception: ';
-  return raw.startsWith(prefix) ? raw.substring(prefix.length) : raw;
+  for (final prefix in ['Exception: ', 'FormatException: ']) {
+    if (raw.startsWith(prefix)) return raw.substring(prefix.length);
+  }
+  return raw;
 }

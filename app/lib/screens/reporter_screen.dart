@@ -124,7 +124,10 @@ class _ReporterScreenState extends State<ReporterScreen> {
         _override = ElementOverride(
           dx: offset.dx,
           dy: offset.dy,
-          scale: settings.scale.clamp(0.5, 2.0),
+          // v1.0.2 (audit 1.10): no clamp here — the model range
+          // is 0.2–4.0 and clamping to 0.5–2.0 silently lost a
+          // saved scale (e.g. 3.0) on the next save.
+          scale: settings.scale,
           hidden: settings.hidden,
         );
         _loading = false;
@@ -478,7 +481,10 @@ class _ReporterScreenState extends State<ReporterScreen> {
       setState(() {
         _busy = false;
         _settings = settings;
-        _status = 'Reporter saved — the live stream uses it now.';
+        // Audit 1.20: say only what was proven — the PUT stored
+        // the settings on the server, not that the live stream is
+        // already using them.
+        _status = 'Reporter saved to the server.';
       });
     } catch (e) {
       _fail(e);
@@ -519,7 +525,7 @@ class _ReporterScreenState extends State<ReporterScreen> {
 
   void _resizeBlock(Offset delta, Size preview) {
     final scale = (_override.scale + delta.dx / preview.width * 2)
-        .clamp(0.5, 2.0);
+        .clamp(0.2, 4.0);
     setState(() {
       _override = _override.copyWith(scale: scale);
     });
@@ -603,7 +609,16 @@ class _ReporterScreenState extends State<ReporterScreen> {
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
-                    initialValue: _settings.fontId,
+                    // v1.0.2 (audit 1.9): an unknown font id from
+                    // the server falls back to the default — the
+                    // dropdown throws when its value is not among
+                    // the items. fromJson already falls back; this
+                    // is belt and braces.
+                    initialValue: kReporterFontIds.contains(
+                      _settings.fontId,
+                    )
+                        ? _settings.fontId
+                        : kReporterDefaultFontId,
                     dropdownColor: const Color(0xFF202A3A),
                     decoration: const InputDecoration(
                       labelText: 'Name font',
@@ -840,9 +855,12 @@ class _ReporterScreenState extends State<ReporterScreen> {
                       Expanded(
                         child: Slider(
                           value: _override.scale,
-                          min: 0.5,
-                          max: 2.0,
-                          divisions: 30,
+                          // v1.0.2 (audit 1.10): the model range is
+                          // 0.2–4.0; the old 0.5–2.0 slider silently
+                          // re-saved a clamped scale.
+                          min: 0.2,
+                          max: 4.0,
+                          divisions: 38,
                           label: '${_override.scale.toStringAsFixed(2)}×',
                           onChanged: (v) {
                             setState(() {
@@ -861,9 +879,12 @@ class _ReporterScreenState extends State<ReporterScreen> {
                       Expanded(
                         child: Slider(
                           value: _override.dx,
-                          min: -0.3,
-                          max: 0.3,
-                          divisions: 60,
+                          // v1.0.2 (audit 1.10): full offset range —
+                          // the old ±0.3 silently lost saved
+                          // positions outside that window.
+                          min: ReporterSettings.kReporterDxMin,
+                          max: ReporterSettings.kReporterDxMax,
+                          divisions: 100,
                           label: _override.dx.toStringAsFixed(2),
                           onChanged: (v) {
                             setState(() {
@@ -882,9 +903,9 @@ class _ReporterScreenState extends State<ReporterScreen> {
                       Expanded(
                         child: Slider(
                           value: _override.dy,
-                          min: -0.3,
-                          max: 0.3,
-                          divisions: 60,
+                          min: ReporterSettings.kReporterDyMin,
+                          max: ReporterSettings.kReporterDyMax,
+                          divisions: 100,
                           label: _override.dy.toStringAsFixed(2),
                           onChanged: (v) {
                             setState(() {

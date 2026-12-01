@@ -206,7 +206,8 @@ async function main() {
         env: {
           ...process.env,
           PORT: '31999',
-          API_TOKEN: 'a'.repeat(64),
+          API_TOKEN_OPERATOR: 'a'.repeat(64),
+          API_TOKEN_READONLY: 'b'.repeat(64),
           GRAPHICS_FONT_PATH: '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
           YOUTUBE_OAUTH_CLIENT_ID: 'yt-client-id-TEST-11111111',
           YOUTUBE_OAUTH_CLIENT_SECRET: 'yt-client-secret-TEST-22222222',

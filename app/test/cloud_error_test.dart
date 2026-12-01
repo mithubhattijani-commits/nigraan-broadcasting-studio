@@ -77,6 +77,37 @@ void main() {
       );
     });
 
+    test('v1.0.2: a 401 maps on the STATUS CODE, not the message '
+        'text — even when the server says something else', () {
+      expect(
+        friendlyCloudError(
+          CloudHttpException(401, 'Invalid token'),
+        ),
+        'Wrong API token — check the token in Settings.',
+      );
+    });
+
+    test('v1.0.2: a 403 maps to the honest read-only message, '
+        'whatever the server text says', () {
+      expect(
+        friendlyCloudError(
+          CloudHttpException(403, 'Forbidden'),
+        ),
+        'This token is read-only — it can view the stream but '
+        'cannot start, stop or change anything. Use an operator '
+        'token in Settings.',
+      );
+    });
+
+    test('v1.0.2: a FormatException never surfaces raw', () {
+      expect(
+        friendlyCloudError(
+          const FormatException('Unexpected character'),
+        ),
+        'Something went wrong: Unexpected character',
+      );
+    });
+
     test('409 already-running message passes through unchanged', () {
       expect(
         friendlyCloudError(

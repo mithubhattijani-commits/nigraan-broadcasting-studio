@@ -51,7 +51,14 @@ class FakeBroadcastService extends BroadcastService {
 
   final List<Map<String, dynamic>> startCalls = [];
   int stopCalls = 0;
+  int statusCalls = 0;
   bool breakingActive = false;
+
+  /// When true, getBreakingStatus throws (simulates a dead server).
+  bool failStatusCalls = false;
+
+  /// Resume point the server reports after a stop (contract §7).
+  Map<String, dynamic>? resumePosition;
 
   @override
   Future<Map<String, dynamic>> startBreaking({
@@ -85,6 +92,8 @@ class FakeBroadcastService extends BroadcastService {
 
   @override
   Future<Map<String, dynamic>> getBreakingStatus() async {
+    statusCalls++;
+    if (failStatusCalls) throw Exception('server down');
     return {
       'success': true,
       'breaking': {
@@ -95,6 +104,7 @@ class FakeBroadcastService extends BroadcastService {
         'repeat': 1,
         'currentRepeat': breakingActive ? 1 : 0,
         'startedAt': null,
+        if (resumePosition != null) 'resumePosition': resumePosition,
       },
     };
   }
@@ -160,13 +170,17 @@ void main() {
 
       BreakingNewsEngine makeEngine({
         String? Function(String localPath)? introCloudMediaId,
+        int maxConsecutivePollFailures = 6,
+        int maxPollAttempts = 180,
       }) {
         return BreakingNewsEngine(
           playlistEngine: playlist,
           broadcastService: broadcast,
           graphicsService: graphics,
           introCloudMediaId: introCloudMediaId,
-          cloudPollInterval: const Duration(milliseconds: 100),
+          cloudPollInterval: const Duration(milliseconds: 50),
+          maxConsecutivePollFailures: maxConsecutivePollFailures,
+          maxPollAttempts: maxPollAttempts,
         );
       }
 
@@ -302,6 +316,94 @@ void main() {
         expect(broadcast.startCalls, isEmpty);
         expect(graphics.headlines, isEmpty);
         expect(playlist.isPlaying, isTrue);
+        engine.dispose();
+      });
+
+      test('v1.0.2: dispose() stops the cloud session and restores '
+          'the playlist — popping the screen never strands a live '
+          'breaking session', () async {
+        await startPlaylist();
+        final engine = makeEngine();
+        final newsPath = await makeFile('news.mp4');
+
+        await engine.startBreakingNews(
+          video: _video('news', newsPath, cloudMediaId: 'media-news'),
+          repeat: 5,
+        );
+        await settle();
+        expect(engine.isActive, isTrue);
+        expect(playlist.isPlaying, isFalse);
+
+        // Pop the screen: dispose WITHOUT finishBreakingNews.
+        engine.dispose();
+        await settle(600);
+
+        expect(broadcast.stopCalls, 1);
+        expect(engine.status, BreakingStatus.completed);
+        expect(playlist.currentIndex, 0);
+        expect(playlist.isPlaying, isTrue);
+      });
+
+      test('v1.0.2: the cloud poll gives up after repeated failures '
+          'and surfaces an error instead of polling forever', () async {
+        await startPlaylist();
+        final engine = makeEngine(maxConsecutivePollFailures: 3);
+        final newsPath = await makeFile('news.mp4');
+
+        await engine.startBreakingNews(
+          video: _video('news', newsPath, cloudMediaId: 'media-news'),
+          repeat: 5,
+        );
+        await settle();
+        expect(engine.isActive, isTrue);
+
+        // The server goes dark: every poll throws.
+        broadcast.failStatusCalls = true;
+        final callsBefore = broadcast.statusCalls;
+        await settle(1500);
+
+        expect(engine.error, contains('Dashboard'));
+        // The loop stopped: no more polls after the error surfaced.
+        final callsAtError = broadcast.statusCalls;
+        expect(callsAtError, greaterThan(callsBefore));
+        await settle(800);
+        expect(broadcast.statusCalls, callsAtError);
+        engine.dispose();
+      });
+
+      test('v1.0.2: after a stop the engine reports the resume '
+          'point from the server', () async {
+        // Playlist videos with cloud ids, so the label can resolve
+        // the title.
+        final p1 = await makeFile('p1.mp4');
+        final p2 = await makeFile('p2.mp4');
+        await playlist.addVideos([
+          _video('p1', p1, cloudMediaId: 'media-p1'),
+          _video('p2', p2, cloudMediaId: 'media-p2'),
+        ]);
+        await settle();
+        expect(playlist.isPlaying, isTrue);
+
+        final engine = makeEngine();
+        final newsPath = await makeFile('news.mp4');
+        broadcast.resumePosition = {
+          'mediaId': 'media-p1',
+          'offsetSec': 83,
+        };
+
+        await engine.startBreakingNews(
+          video: _video('news', newsPath, cloudMediaId: 'media-news'),
+          repeat: 1,
+        );
+        await settle();
+        expect(engine.isActive, isTrue);
+
+        await engine.finishBreakingNews();
+        await settle();
+
+        expect(engine.resumePosition?.mediaId, 'media-p1');
+        expect(engine.resumePosition?.offsetSec, 83);
+        expect(engine.resumeLabel, 'Resumes at Video p1 1:23');
         engine.dispose();
       });
     },

@@ -5,17 +5,36 @@ import '../models/news_video.dart';
 class MediaLibraryService {
   static const String storageKey = 'nigraan_news_media';
 
+  /// Loads the local library. A corrupt stored string, or one bad
+  /// entry inside it, never kills the screen (audit 1.7): the bad
+  /// entry is skipped and the rest still load; a wholly unreadable
+  /// blob loads as empty.
   Future<List<NewsVideo>> getVideos() async {
     final prefs = await SharedPreferences.getInstance();
     final data = prefs.getString(storageKey);
 
     if (data == null) return [];
 
-    final List<dynamic> decoded = jsonDecode(data);
+    List<dynamic> decoded;
+    try {
+      decoded = jsonDecode(data) as List<dynamic>;
+    } catch (_) {
+      return [];
+    }
 
-    return decoded
-        .map((item) => NewsVideo.fromJson(item))
-        .toList();
+    final videos = <NewsVideo>[];
+    for (final item in decoded) {
+      try {
+        if (item is Map) {
+          videos.add(
+            NewsVideo.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      } catch (_) {
+        // One corrupt entry is skipped, never fatal.
+      }
+    }
+    return videos;
   }
 
   Future<void> saveVideos(List<NewsVideo> videos) async {

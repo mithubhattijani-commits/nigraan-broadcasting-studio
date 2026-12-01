@@ -1,7 +1,31 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
+import 'cloud_error.dart';
+
+/// A fresh JPEG snapshot from GET /api/broadcast/preview (v1.0.2
+/// contract §3): the bytes plus the server's timestamp/state
+/// headers. `state` is `live` when a broadcast is running, `idle`
+/// otherwise — the Dashboard shows LIVE / NOT LIVE from this, never
+/// from a static picture.
+class BroadcastPreview {
+  BroadcastPreview({
+    required this.bytes,
+    required this.capturedAt,
+    required this.state,
+  });
+
+  final Uint8List bytes;
+
+  /// Value of the `X-Preview-At` header (null when the server
+  /// did not send one).
+  final String? capturedAt;
+
+  /// Value of the `X-Preview-State` header (`live` / `idle`).
+  final String? state;
+}
 
 class ApiClient {
   final Future<Map<String, String>> Function() authHeaders;
@@ -28,6 +52,39 @@ class ApiClient {
         .timeout(AppConfig.requestTimeout);
 
     return _decode(response);
+  }
+
+  /// Fetches raw bytes (the live-preview JPEG, contract §3).
+  /// Throws [CloudHttpException] on non-2xx — including the 503
+  /// the server returns when no frame can be produced — so the
+  /// caller can show the honest error instead of a stale picture.
+  Future<BroadcastPreview> getBytes(String path) async {
+    final headers = await authHeaders();
+
+    final response = await http
+        .get(endpoint(path), headers: headers)
+        .timeout(AppConfig.requestTimeout);
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      String message = 'Server request failed (${response.statusCode}).';
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) {
+          message = decoded['error']?.toString() ??
+              decoded['message']?.toString() ??
+              message;
+        }
+      } catch (_) {
+        // Non-JSON error body — keep the status-code message.
+      }
+      throw CloudHttpException(response.statusCode, message);
+    }
+
+    return BroadcastPreview(
+      bytes: response.bodyBytes,
+      capturedAt: response.headers['x-preview-at'],
+      state: response.headers['x-preview-state'],
+    );
   }
 
   Future<Map<String, dynamic>> post(
@@ -70,6 +127,19 @@ class ApiClient {
     return _decode(response);
   }
 
+  /// DELETE (v1.0.2 contract §6: DELETE /api/media/:id). Returns
+  /// the decoded body; throws [CloudHttpException] on non-2xx so
+  /// the caller can tell a 409 `in_playlist` from a 403/404.
+  Future<Map<String, dynamic>> delete(String path) async {
+    final headers = await authHeaders();
+
+    final response = await http
+        .delete(endpoint(path), headers: headers)
+        .timeout(AppConfig.requestTimeout);
+
+    return _decode(response);
+  }
+
   Map<String, dynamic> _decode(http.Response response) {
     dynamic decoded;
 
@@ -91,7 +161,12 @@ class ApiClient {
               decoded['message']?.toString()
           : null;
 
-      throw Exception(
+      // v1.0.2: carry the status code with the failure so auth
+      // mapping matches on the code, not on the message string
+      // (audit 1.34). The message text is unchanged, so existing
+      // callers that match on text keep working.
+      throw CloudHttpException(
+        response.statusCode,
         message ?? 'Server request failed (${response.statusCode}).',
       );
     }

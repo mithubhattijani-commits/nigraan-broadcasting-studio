@@ -49,7 +49,8 @@ async function main() {
       introMediaId: null,
       repeat: 1,
       currentRepeat: 0,
-      startedAt: null
+      startedAt: null,
+      resumePosition: null
     });
     console.log('PASS: breaking start with no broadcast → 409; stop/status idle → 200');
 
@@ -121,7 +122,12 @@ async function main() {
     assert.equal(res.status, 409);
     console.log('PASS: breaking start → 200 shape; second start → 409; playlist PUT → 409; broadcast start → 409');
 
-    // --- Breaking finishes normally → playlist resumes from the top --
+    // --- Breaking finishes normally → playlist resumes at the EXACT
+    // interrupted position (v1.0.2 §7, supersedes the v1.0.1
+    // restart-from-the-top behaviour) -------------------------------
+    const loopCountBefore = stubInvocations().filter(
+      (inv) => inv.args.includes('-stream_loop')
+    ).length;
     const resumed = await eng.waitForBreaking(false);
     assert.equal(resumed.active, false);
     const live2 = await eng.waitForStatus('live');
@@ -129,7 +135,36 @@ async function main() {
     assert.equal(live2.startedAt, startedAt, 'startedAt survives the full interrupt cycle');
     res = await req('GET', '/api/broadcast/status');
     assert.equal(res.json.breakingActive, false);
-    console.log('PASS: breaking child exit 0 → playlist resumes, broadcast live again, startedAt unchanged');
+    // The resumed playlist child must seek to the interruption point,
+    // not restart from the top: its args carry -ss with the position
+    // captured when breaking started.
+    const resumedInvocations = stubInvocations().filter(
+      (inv) => inv.args.includes('-stream_loop')
+    );
+    assert.ok(
+      resumedInvocations.length > loopCountBefore,
+      'expected a resumed playlist child after breaking finished'
+    );
+    const resumedArgs = resumedInvocations[resumedInvocations.length - 1].args;
+    const ssIdx = resumedArgs.indexOf('-ss');
+    assert.ok(ssIdx >= 0, `resumed child must seek (-ss); args: ${resumedArgs.join(' ')}`);
+    const seekSec = Number(resumedArgs[ssIdx + 1]);
+    assert.ok(
+      seekSec > 0 && seekSec < 4,
+      `resume seek must be inside the 4s playlist loop, got ${seekSec}`
+    );
+    res = await req('GET', '/api/breaking/status');
+    assert.ok(res.json.breaking.resumePosition, 'resumePosition is reported after breaking');
+    assert.ok(
+      [intro.id, clip.id].includes(res.json.breaking.resumePosition.mediaId),
+      `resumePosition mediaId must be a playlist item, got ${JSON.stringify(res.json.breaking.resumePosition)}`
+    );
+    assert.ok(
+      res.json.breaking.resumePosition.offsetSec >= 0 &&
+      res.json.breaking.resumePosition.offsetSec < 2,
+      `resumePosition offsetSec must be inside a 2s clip, got ${JSON.stringify(res.json.breaking.resumePosition)}`
+    );
+    console.log(`PASS: breaking child exit 0 → playlist resumes at exact position (-ss ${seekSec}s), broadcast live again, startedAt unchanged`);
 
     // --- Manual stop resumes the playlist -----------------------------
     res = await reqJson('POST', '/api/breaking/start', { mediaIds: [clip.id], repeat: 1 });

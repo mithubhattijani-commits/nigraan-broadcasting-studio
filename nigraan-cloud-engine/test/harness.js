@@ -72,6 +72,7 @@ async function startEngine(extraEnv = {}) {
     'graphics_engine.js',
     'stream_targets.js',
     'youtube_privacy.js',
+    'alerts.js',
     'package.json'
   ]) {
     fs.copyFileSync(path.join(ENGINE_DIR, file), path.join(dir, file));
@@ -91,58 +92,147 @@ async function startEngine(extraEnv = {}) {
     fs.copyFileSync(logo, path.join(dir, 'assets', 'nigraan_logo.png'));
   }
 
-  const token = crypto.randomBytes(32).toString('hex');
+  const operatorToken = crypto.randomBytes(32).toString('hex');
+  const readonlyToken = crypto.randomBytes(32).toString('hex');
   const port = nextPort++;
   const stubLog = path.join(dir, 'stub-ffmpeg.log');
 
   const env = {
     ...process.env,
     PORT: String(port),
-    API_TOKEN: token,
+    API_TOKEN_OPERATOR: operatorToken,
+    API_TOKEN_READONLY: readonlyToken,
     FFMPEG_PATH: path.join(__dirname, 'stub-ffmpeg.js'),
     FFPROBE_PATH: 'ffprobe',
+    // The preview endpoint extracts a real JPEG frame — it needs the
+    // real ffmpeg, not the stub.
+    PREVIEW_FFMPEG_PATH: 'ffmpeg',
     GRAPHICS_FONT_PATH: FONT_PATH,
     FACEBOOK_RTMPS_URL: 'rtmps://facebook.example.com/live/fbstreamkey1',
     YOUTUBE_RTMPS_URL: 'rtmps://youtube.example.com/live/ytstreamkey1',
     RATE_LIMIT_GENERAL_MAX: '100000',
     RATE_LIMIT_UPLOAD_MAX: '100000',
+    // The harness runs in os.tmpdir() (a small tmpfs here), so the
+    // 5 GB disk-free guard would refuse every upload. Tests that
+    // cover the guard set DISK_FREE_MIN_MB explicitly.
+    DISK_FREE_MIN_MB: '0',
     STUB_LOG: stubLog,
+    STUB_FACEBOOK_URL: 'rtmps://facebook.example.com/live/fbstreamkey1',
+    STUB_YOUTUBE_URL: 'rtmps://youtube.example.com/live/ytstreamkey1',
     ...extraEnv
   };
 
-  const child = spawn('node', ['server.js'], {
-    cwd: dir,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-
-  let serverOutput = '';
-  child.stdout.on('data', (d) => { serverOutput += d; });
-  child.stderr.on('data', (d) => { serverOutput += d; });
-
   const base = `http://127.0.0.1:${port}`;
-  const headers = { Authorization: `Bearer ${token}` };
+  const headers = { Authorization: `Bearer ${operatorToken}` };
+  const readonlyHeaders = { Authorization: `Bearer ${readonlyToken}` };
+
+  let child = null;
+  let serverOutput = '';
+
+  function spawnServer() {
+    child = spawn('node', ['server.js'], {
+      cwd: dir,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stdout.on('data', (d) => { serverOutput += d; });
+    child.stderr.on('data', (d) => { serverOutput += d; });
+    return child;
+  }
+
+  async function waitForHealth(timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        const res = await fetch(`${base}/health`);
+        if (res.ok) return;
+      } catch {}
+      if (Date.now() > deadline) {
+        try { child.kill('SIGKILL'); } catch {}
+        throw new Error(
+          `engine did not come up on port ${port}. Output:\n${serverOutput}`
+        );
+      }
+      await sleep(200);
+    }
+  }
+
+  spawnServer();
 
   // Wait for /health.
-  const deadline = Date.now() + 15000;
-  for (;;) {
+  await waitForHealth();
+
+  // Kill just the server process (no dir cleanup) and wait for it to
+  // exit — the data dir survives, so a later startAgain() boots from
+  // the same state (crash simulation without the pkill/rm of stop()).
+  async function killServer(signal = 'SIGKILL') {
     try {
-      const res = await fetch(`${base}/health`);
-      if (res.ok) break;
+      child.kill(signal);
     } catch {}
-    if (Date.now() > deadline) {
-      try { child.kill('SIGKILL'); } catch {}
-      throw new Error(
-        `engine did not come up on port ${port}. Output:\n${serverOutput}`
-      );
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 5000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  // Boot a fresh server process in the same dir (assumes the previous
+  // one is dead) and wait for /health.
+  async function startAgain() {
+    spawnServer();
+    await waitForHealth();
+  }
+
+  // Crash-restart in place (v1.0.2): SIGKILL the server (as a crash
+  // or power loss would — no graceful shutdown, no state cleanup),
+  // then boot a fresh process in the SAME dir with the SAME env and
+  // port, so auto-resume / orphan-sweep behaviour can be observed.
+  // Returns the pids of the stub ffmpeg children that were alive
+  // before the kill (for orphan assertions).
+  async function restart() {
+    const before = stubInvocations();
+    await killServer('SIGKILL');
+    await startAgain();
+    return before.map((inv) => inv.pid);
+  }
+
+  function stubInvocations() {
+    try {
+      return fs.readFileSync(stubLog, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    } catch {
+      return [];
     }
-    await sleep(200);
   }
 
   async function req(method, urlPath, options = {}) {
     const init = {
       method,
       headers: { ...headers, ...(options.headers || {}) }
+    };
+    if (options.body !== undefined) {
+      init.body = options.body;
+    }
+    const res = await fetch(`${base}${urlPath}`, init);
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {}
+    return { status: res.status, json, text: JSON.stringify(json) };
+  }
+
+  // Same as req() but with an explicit Bearer token (or none).
+  async function reqWith(authToken, method, urlPath, options = {}) {
+    const init = {
+      method,
+      headers: {
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...(options.headers || {})
+      }
     };
     if (options.body !== undefined) {
       init.body = options.body;
@@ -235,15 +325,23 @@ async function startEngine(extraEnv = {}) {
   return {
     dir,
     base,
-    token,
+    token: operatorToken,
+    operatorToken,
+    readonlyToken,
+    readonlyHeaders,
     stubLog,
-    child,
+    get child() { return child; },
     req,
+    reqWith,
     reqJson,
     waitForStatus,
     waitForBreaking,
     uploadVideo,
     stop,
+    restart,
+    killServer,
+    startAgain,
+    stubInvocations,
     graphicsDir: path.join(dir, 'data', 'graphics'),
     videoDir: path.join(dir, 'data', 'videos')
   };

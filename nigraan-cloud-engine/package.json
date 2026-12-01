@@ -4,15 +4,14 @@
     "express": "^4.22.0",
     "express-rate-limit": "^8.7.5",
     "helmet": "^8.3.0",
-    "multer": "^2.5.0",
-    "zod": "^3.23.8"
+    "multer": "^2.5.0"
   },
   "description": "Nigraan Broadcasting Studio Cloud Engine",
   "main": "server.js",
   "name": "nigraan-cloud-engine",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/reporter.test.js && node test/breaking.test.js && node test/privacy.test.js"
+    "test": "node test/reporter.test.js && node test/breaking.test.js && node test/privacy.test.js && node test/v102.test.js"
   },
-  "version": "1.0.0"
+  "version": "1.0.2"
 }
