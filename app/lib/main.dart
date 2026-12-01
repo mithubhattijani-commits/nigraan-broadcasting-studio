@@ -14,10 +14,12 @@ import 'screens/playlist_screen.dart';
 import 'services/api_client.dart';
 import 'services/app_update_service.dart';
 import 'services/broadcast_service.dart';
+import 'services/cloud_error.dart';
 import 'services/cloud_media_service.dart';
 import 'services/cloud_settings.dart';
 import 'services/graphics_service.dart';
 import 'services/media_library_service.dart';
+import 'services/reporter_service.dart';
 import 'services/system_health_service.dart';
 import 'services/unity_ads_service.dart';
 
@@ -91,6 +93,26 @@ class _MainNavigationState extends State<MainNavigation> {
   late final SystemHealthService _healthService;
   late final CloudMediaService _cloudMediaService;
   late GraphicsService _graphicsService;
+  late ReporterService _reporterService;
+
+  /// Local path → cloud media id for the media library — resolves
+  /// the breaking intro's cloud id (null = the intro was never
+  /// uploaded, so no intro on the stream, contract §3.6).
+  final Map<String, String> _cloudMediaIdsByPath = {};
+
+  String? _introCloudMediaId(String localPath) =>
+      _cloudMediaIdsByPath[localPath];
+
+  Future<void> _loadIntroCloudIds() async {
+    final videos = await MediaLibraryService().getVideos();
+    _cloudMediaIdsByPath.clear();
+    for (final v in videos) {
+      final id = v.cloudMediaId;
+      if (id != null && id.isNotEmpty) {
+        _cloudMediaIdsByPath[v.filePath] = id;
+      }
+    }
+  }
 
   /// Media ids currently saved in the cloud playlist (loaded on
   /// start / after a settings change). Display only — the on-device
@@ -108,6 +130,7 @@ class _MainNavigationState extends State<MainNavigation> {
     _playlistEngine.initialize();
     _loadIntroPath();
     _buildCloudServices();
+    unawaited(_loadIntroCloudIds());
     unawaited(_initCloud());
     _playlistEngine.addListener(_onLocalPlaylistChanged);
     // Silent launch update check (dialog only when an update exists).
@@ -136,6 +159,10 @@ class _MainNavigationState extends State<MainNavigation> {
 
   void _rebuildGraphicsService() {
     _graphicsService = GraphicsService(
+      baseUrl: AppConfig.apiBaseUrl,
+      getAuthHeaders: _cloudSettings.authHeaders,
+    );
+    _reporterService = ReporterService(
       baseUrl: AppConfig.apiBaseUrl,
       getAuthHeaders: _cloudSettings.authHeaders,
     );
@@ -278,6 +305,7 @@ class _MainNavigationState extends State<MainNavigation> {
         broadcastService: _broadcastService,
         healthService: _healthService,
         graphicsService: _graphicsService,
+        reporterService: _reporterService,
         cloudPlaylistCount: _cloudPlaylistIds.length,
         cloudSyncNote: _cloudSyncNote,
       ),
@@ -286,6 +314,9 @@ class _MainNavigationState extends State<MainNavigation> {
         playlistEngine: _playlistEngine,
         selectBreakingVideo: _selectBreakingVideo,
         introVideoPath: _introVideoPath,
+        broadcastService: _broadcastService,
+        graphicsService: _graphicsService,
+        introCloudMediaId: _introCloudMediaId,
       ),
       const MediaLibraryScreen(),
       SettingsScreen(
@@ -534,6 +565,10 @@ class DashboardScreen extends StatefulWidget {
   final SystemHealthService? healthService;
   final GraphicsService? graphicsService;
 
+  /// Reporter panel service (v1.0.1) — passed to the Graphics
+  /// Control screen, which opens the Reporter screen with it.
+  final ReporterService? reporterService;
+
   /// Items currently saved in the cloud playlist (display only).
   final int cloudPlaylistCount;
 
@@ -548,6 +583,7 @@ class DashboardScreen extends StatefulWidget {
     this.broadcastService,
     this.healthService,
     this.graphicsService,
+    this.reporterService,
     this.cloudPlaylistCount = 0,
     this.cloudSyncNote,
   });
@@ -567,6 +603,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   /// Detail under the state badge (server error text / reconnect note).
   String? _stateDetail;
+
+  /// GO LIVE privacy picker (v1.0.1, contract §4.6): public /
+  /// unlisted / private, default public.
+  String _privacy = 'public';
+
+  /// The start response's privacy outcome, kept for the session.
+  /// [_privacyMessage] is shown verbatim; a Private/Unlisted
+  /// badge is shown ONLY when [_privacyApplied] is true — never
+  /// claim privacy was applied when it was not.
+  String? _privacyMessage;
+  bool _privacyApplied = false;
 
   bool _serverReachable = false;
   String? _healthError;
@@ -634,8 +681,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _serverReachable = ok;
       _healthError = ok
           ? null
-          : 'Server unreachable: '
-              '${server is Map ? (server['error'] ?? 'unknown error') : 'unknown error'}';
+          : friendlyCloudError(
+              server is Map
+                  ? (server['error'] ?? 'unknown error')
+                  : 'unknown error',
+            );
     });
   }
 
@@ -682,7 +732,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               .toList();
         }
       });
-    } catch (_) {
+    } catch (e) {
       // Network drop: keep the last known state, but say so honestly.
       // A broadcast that was running is now Reconnecting, not Offline.
       if (!mounted) return;
@@ -690,7 +740,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         if (_displayState != BroadcastDisplayState.offline &&
             _displayState != BroadcastDisplayState.error) {
           _displayState = BroadcastDisplayState.reconnecting;
-          _stateDetail = 'Connection lost — retrying…';
+          _stateDetail = friendlyCloudError(e);
         }
       });
     } finally {
@@ -769,12 +819,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _stateDetail = null;
     });
     try {
-      final result = await service.start();
+      final result = await service.start(privacy: _privacy);
       if (!mounted) return;
       setState(() {
         _busy = false;
         _displayState =
             _mapApiStatus((result['status'] as String?) ?? 'starting');
+        // Privacy outcome (contract §4.6): show the server's
+        // message verbatim, kept for the session.
+        _privacyMessage = result['privacyMessage'] as String?;
+        _privacyApplied = result['privacyApplied'] == true;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -789,10 +843,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       setState(() {
         _busy = false;
         _displayState = BroadcastDisplayState.error;
-        _stateDetail = e.toString();
+        _stateDetail = friendlyCloudError(e);
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not start broadcast: $e')),
+        SnackBar(
+          content: Text(
+            'Could not start broadcast: ${friendlyCloudError(e)}',
+          ),
+        ),
       );
     }
   }
@@ -830,10 +888,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       setState(() {
         _busy = false;
         _displayState = BroadcastDisplayState.error;
-        _stateDetail = e.toString();
+        _stateDetail = friendlyCloudError(e);
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not stop broadcast: $e')),
+        SnackBar(
+          content: Text(
+            'Could not stop broadcast: ${friendlyCloudError(e)}',
+          ),
+        ),
       );
     }
   }
@@ -851,7 +913,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) => GraphicsControlScreen(service: service),
+        builder: (_) => GraphicsControlScreen(
+          service: service,
+          reporterService: widget.reporterService,
+        ),
       ),
     );
   }
@@ -1009,6 +1074,48 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                   ),
                 ],
+                // Privacy outcome from the last GO LIVE (contract
+                // §4.6): the server's message, verbatim. A
+                // Private/Unlisted badge appears ONLY when the
+                // server confirmed it (privacyApplied == true).
+                if (_privacyMessage != null &&
+                    _privacyMessage!.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      if (_privacyApplied && _privacy != 'public')
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.amber.withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            _privacy.toUpperCase(),
+                            style: const TextStyle(
+                              color: Colors.amber,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ),
+                      if (_privacyApplied && _privacy != 'public')
+                        const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _privacyMessage!,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 if (_apiSaysLive) ...[
                   const SizedBox(height: 10),
                   const Text(
@@ -1022,6 +1129,58 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ],
                 const SizedBox(height: 14),
+                // Privacy picker (v1.0.1, contract §4.6): chosen
+                // before GO LIVE, sent with the start call.
+                Row(
+                  children: [
+                    const Text(
+                      'PRIVACY',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white70,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _privacy,
+                        dropdownColor: const Color(0xFF202A3A),
+                        decoration: const InputDecoration(
+                          filled: true,
+                          fillColor: Color(0xFF202A3A),
+                          border: OutlineInputBorder(),
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                        ),
+                        items: const [
+                          DropdownMenuItem(
+                            value: 'public',
+                            child: Text('Public'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'unlisted',
+                            child: Text('Unlisted'),
+                          ),
+                          DropdownMenuItem(
+                            value: 'private',
+                            child: Text('Private'),
+                          ),
+                        ],
+                        onChanged: _busy || _isBroadcastRunning
+                            ? null
+                            : (value) {
+                                if (value != null) {
+                                  setState(() => _privacy = value);
+                                }
+                              },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
                 Row(
                   children: [
                     Expanded(
@@ -1576,7 +1735,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
           const Center(
             child: Text(
-              'NIGRAAN BROADCASTING STUDIO\nVersion 1.0.0',
+              'NIGRAAN BROADCASTING STUDIO\nVersion 1.0.1',
               textAlign: TextAlign.center,
               style: TextStyle(color: Colors.white38, fontSize: 11),
             ),

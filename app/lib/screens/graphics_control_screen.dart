@@ -1,12 +1,21 @@
 import 'package:flutter/material.dart';
+import '../services/cloud_error.dart';
 import '../services/graphics_service.dart';
+import '../services/reporter_service.dart';
+import 'reporter_screen.dart';
 
 class GraphicsControlScreen extends StatefulWidget {
   final GraphicsService service;
 
+  /// Reporter panel service (v1.0.1). Null = reporter entry hidden
+  /// (the Graphics screen itself never grows a second copy of the
+  /// reporter fields — the Reporter screen owns them).
+  final ReporterService? reporterService;
+
   const GraphicsControlScreen({
     super.key,
     required this.service,
+    this.reporterService,
   });
 
   @override
@@ -50,7 +59,7 @@ class _GraphicsControlScreenState
       if (!mounted) return;
       setState(() {
         loading = false;
-        errorMessage = error.toString();
+        errorMessage = friendlyCloudError(error);
       });
     }
   }
@@ -79,7 +88,7 @@ class _GraphicsControlScreenState
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        errorMessage = error.toString();
+        errorMessage = friendlyCloudError(error);
       });
     } finally {
       if (mounted) {
@@ -168,6 +177,27 @@ class _GraphicsControlScreenState
                   icon: const Icon(Icons.refresh),
                   label: const Text('Refresh Settings'),
                 ),
+
+                // Reporter panel (v1.0.1) — its own screen; this
+                // screen keeps only the legacy ticker/breaking/
+                // reporter/location text fields.
+                if (widget.reporterService != null) ...[
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => ReporterScreen(
+                            service: widget.reporterService!,
+                          ),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.person),
+                    label: const Text('Reporter photo & settings'),
+                  ),
+                ],
               ],
             ),
     );

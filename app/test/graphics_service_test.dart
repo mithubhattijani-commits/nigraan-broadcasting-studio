@@ -41,6 +41,22 @@ void main() {
         'reporter': 'Test reporter',
         'location': 'Test location',
         'logoConfigured': true,
+        'reporterSettings': {
+          'name': 'Test reporter',
+          'location': 'Test location',
+          'photo': null,
+          'bgRemoved': false,
+          'bgMode': 'none',
+          'replaceColor': null,
+          'keyColor': null,
+          'keyTolerance': 0.30,
+          'position': {'x': 0.014, 'y': 0.125},
+          'scale': 1.0,
+          'hidden': false,
+          'fontId': 'jameel_kasheeda',
+          'showName': true,
+        },
+        'photoConfigured': false,
       },
     });
     server.route('PUT', '/api/graphics', json: {
@@ -109,6 +125,61 @@ void main() {
       'reporter': 'New reporter',
       'location': 'New location',
     });
+  });
+
+  test('getGraphics returns reporterSettings / photoConfigured '
+      'when the server sends them', () async {
+    final graphics = await service.getGraphics();
+    final settings = graphics['reporterSettings'] as Map<String, dynamic>;
+    expect(settings['name'], 'Test reporter');
+    expect(settings['bgMode'], 'none');
+    expect(settings['fontId'], 'jameel_kasheeda');
+    expect(graphics['photoConfigured'], isFalse);
+  });
+
+  test('saveGraphics with a reporter map sends the reporter object '
+      'in the PUT body alongside the legacy fields', () async {
+    const reporterSettings = {
+      'name': 'New reporter',
+      'location': 'New location',
+      'photo': null,
+      'bgRemoved': true,
+      'bgMode': 'remove',
+      'replaceColor': null,
+      'keyColor': null,
+      'keyTolerance': 0.30,
+      'position': {'x': 0.014, 'y': 0.125},
+      'scale': 1.0,
+      'hidden': false,
+      'fontId': 'jameel_kasheeda',
+      'showName': true,
+    };
+    await service.saveGraphics(
+      ticker: 'New ticker',
+      breaking: '',
+      reporter: 'New reporter',
+      location: 'New location',
+      reporterSettings: reporterSettings,
+    );
+    expect(server.requests, hasLength(1));
+    final request = server.requests.single;
+    expect(request.method, 'PUT');
+    expect(request.path, '/api/graphics');
+    final body = jsonDecode(request.body) as Map<String, dynamic>;
+    expect(body['ticker'], 'New ticker');
+    expect(body['breaking'], '');
+    expect(body['location'], 'New location');
+    // The `reporter` key carries the OBJECT, not the name string.
+    expect(body['reporter'], reporterSettings);
+  });
+
+  test('setBreakingHeadline PUTs only the breaking field', () async {
+    await service.setBreakingHeadline('Big breaking news');
+    expect(server.requests, hasLength(1));
+    final request = server.requests.single;
+    expect(request.method, 'PUT');
+    expect(request.path, '/api/graphics');
+    expect(jsonDecode(request.body), {'breaking': 'Big breaking news'});
   });
 
   test('saveGraphics throws on a non-200 response', () async {

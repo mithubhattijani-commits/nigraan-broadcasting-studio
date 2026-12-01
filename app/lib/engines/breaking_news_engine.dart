@@ -1,9 +1,14 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
 
+import '../config/app_config.dart';
 import '../models/news_video.dart';
+import '../services/broadcast_service.dart';
+import '../services/cloud_error.dart';
+import '../services/graphics_service.dart';
 import 'playlist_engine.dart';
 
 enum BreakingStatus {
@@ -17,9 +22,46 @@ enum BreakingStatus {
 class BreakingNewsEngine extends ChangeNotifier {
   final PlaylistEngine playlistEngine;
 
+  /// Cloud services (v1.0.1, contract §3.6). Null = local-only
+  /// engine, exactly as before. Cloud mode is used only when a
+  /// [broadcastService] is given AND [AppConfig.isConfigured]
+  /// AND the breaking video has a non-empty `cloudMediaId`.
+  final BroadcastService? broadcastService;
+
+  /// Sets the breaking headline on the server before a cloud
+  /// start (PUT /api/graphics `breaking`). Null = no headline
+  /// call (local-only engine).
+  final GraphicsService? graphicsService;
+
+  /// Maps a local intro-video path to its cloud media id (the
+  /// intro has a cloud id only if that video was uploaded).
+  /// Null / returning null = no intro on the stream.
+  final String? Function(String localPath)? introCloudMediaId;
+
+  /// Cloud status-poll interval (contract: the existing 10 s
+  /// status-refresh interval). Injectable so tests can shrink it.
+  final Duration cloudPollInterval;
+
   BreakingNewsEngine({
     required this.playlistEngine,
+    this.broadcastService,
+    this.graphicsService,
+    this.introCloudMediaId,
+    this.cloudPollInterval = const Duration(seconds: 10),
   });
+
+  /// Exact refusal string (contract §3.6) when cloud mode is
+  /// available but the video was never uploaded to the cloud.
+  /// The engine must NOT fall back to local playback and pretend
+  /// the stream is showing breaking news.
+  static const String cloudVideoRequiredMessage =
+      'Upload this video to the cloud first — breaking news on the '
+      'live stream needs a cloud video.';
+
+  /// True while a cloud breaking session is active.
+  bool _cloudActive = false;
+
+  bool get isCloudActive => _cloudActive;
 
   VideoPlayerController? _breakingController;
 
@@ -78,6 +120,25 @@ class BreakingNewsEngine extends ChangeNotifier {
     if (repeat < 1 || repeat > 10) {
       _error = 'Repeat count must be between 1 and 10.';
       _notify();
+      return;
+    }
+
+    // Cloud mode (v1.0.1, contract §3.6): a broadcast service is
+    // wired AND a cloud server is configured. A video with no
+    // cloudMediaId is refused with the exact contract string —
+    // never local playback pretending to be on the stream.
+    final cloudCapable =
+        broadcastService != null && AppConfig.isConfigured;
+    if (cloudCapable) {
+      final cloudId = video.cloudMediaId;
+      if (cloudId == null || cloudId.isEmpty) {
+        _status = BreakingStatus.error;
+        _error = cloudVideoRequiredMessage;
+        _notify();
+        return;
+      }
+      await _startCloudBreaking(video: video, cloudMediaId: cloudId,
+          introVideoPath: introVideoPath, repeat: repeat);
       return;
     }
 
@@ -143,6 +204,100 @@ class BreakingNewsEngine extends ChangeNotifier {
       await _restoreNormalPlaylist();
     } finally {
       _isProcessing = false;
+    }
+  }
+
+  /// Cloud breaking start (contract §3.6): set the breaking
+  /// headline, POST /api/breaking/start, report `playingNews`
+  /// locally, then poll GET /api/breaking/status until the server
+  /// reports idle — then `completed` + the same local restore as
+  /// the local path. A failed start restores the local playlist
+  /// (never leave it paused because the server call failed).
+  Future<void> _startCloudBreaking({
+    required NewsVideo video,
+    required String cloudMediaId,
+    String? introVideoPath,
+    required int repeat,
+  }) async {
+    if (_isProcessing || isActive) {
+      _error = 'Another breaking news session is already active.';
+      _notify();
+      return;
+    }
+    _isProcessing = true;
+    _breakingVideo = video;
+    _introPath = introVideoPath;
+    _repeatCount = repeat;
+    _currentRepeat = 0;
+    _error = null;
+    try {
+      // Save + pause the local playlist exactly as the local path
+      // does (the server resumes its own loop; the local one is
+      // restored when breaking ends).
+      _savedPlaylistIndex = playlistEngine.currentIndex;
+      _wasPlaylistPlaying = playlistEngine.isPlaying;
+      final normalController = playlistEngine.controller;
+      if (normalController != null &&
+          normalController.value.isInitialized) {
+        _savedPlaylistPosition = normalController.value.position;
+      } else {
+        _savedPlaylistPosition = Duration.zero;
+      }
+      await playlistEngine.pause();
+      if (_disposed) return;
+
+      // 1. Headline on the server (the server never invents it).
+      await graphicsService?.setBreakingHeadline(video.title);
+      // 2. Start breaking on the stream. The intro has a cloud id
+      // only if that video was uploaded — otherwise null, no intro.
+      final introId = introVideoPath != null && introVideoPath.isNotEmpty
+          ? introCloudMediaId?.call(introVideoPath)
+          : null;
+      await broadcastService!.startBreaking(
+        mediaIds: [cloudMediaId],
+        introMediaId: introId,
+        repeat: repeat,
+      );
+      if (_disposed) return;
+      _cloudActive = true;
+      _status = BreakingStatus.playingNews;
+      _currentRepeat = 1;
+      _notify();
+      // 3. Poll until the server reports idle, then complete.
+      unawaited(_pollCloudBreaking());
+    } catch (e) {
+      _cloudActive = false;
+      _status = BreakingStatus.error;
+      _error = 'Breaking news failed: ${friendlyCloudError(e)}';
+      _notify();
+      await _restoreNormalPlaylist();
+    } finally {
+      _isProcessing = false;
+    }
+  }
+
+  /// Polls GET /api/breaking/status every [cloudPollInterval]
+  /// until `active == false`, then completes the session. A
+  /// transient poll failure is ignored (the next poll retries);
+  /// the loop also ends when the session is finished elsewhere
+  /// or the engine is disposed.
+  Future<void> _pollCloudBreaking() async {
+    while (!_disposed && _cloudActive) {
+      await Future.delayed(cloudPollInterval);
+      if (_disposed || !_cloudActive) return;
+      try {
+        final data = await broadcastService!.getBreakingStatus();
+        final breaking = data['breaking'];
+        final active = breaking is Map
+            ? breaking['active'] == true
+            : data['active'] == true;
+        if (!active) {
+          await finishBreakingNews();
+          return;
+        }
+      } catch (_) {
+        // Transient — keep polling.
+      }
     }
   }
 
@@ -257,9 +412,21 @@ class BreakingNewsEngine extends ChangeNotifier {
     }
   }
 
-  // Stop breaking news and resume normal playlist.
+  // Stop breaking news and resume normal playlist. In cloud mode
+  // this POSTs /api/breaking/stop first; a failed stop still
+  // restores the local playlist (never leave it paused because
+  // the server call failed) and surfaces the error.
   Future<void> finishBreakingNews() async {
     if (_disposed) return;
+
+    if (_cloudActive) {
+      _cloudActive = false;
+      try {
+        await broadcastService!.stopBreaking();
+      } catch (e) {
+        _error = 'Breaking news failed: ${friendlyCloudError(e)}';
+      }
+    }
 
     await _disposeBreakingPlayer();
 

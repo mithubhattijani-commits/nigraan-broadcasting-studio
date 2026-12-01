@@ -31,7 +31,40 @@ class GraphicsService {
     required String breaking,
     required String reporter,
     required String location,
+    Map<String, dynamic>? reporterSettings,
   }) async {
+    final headers = await getAuthHeaders();
+
+    // The `reporter` key carries EITHER the legacy name string OR
+    // the v1.0.1 reporter-settings object (contract §2.1 — the
+    // server distinguishes by type). When the object is given it
+    // replaces the string in the body; ticker/breaking/location
+    // still go alongside it.
+    final body = <String, dynamic>{
+      'ticker': ticker,
+      'breaking': breaking,
+      'reporter': reporterSettings ?? reporter,
+      'location': location,
+    };
+
+    final response = await http.put(
+      Uri.parse('$baseUrl/api/graphics'),
+      headers: {
+        ...headers,
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode(body),
+    );
+
+    if (response.statusCode != 200) {
+      throw Exception('Graphics settings could not be saved.');
+    }
+  }
+
+  /// Sets only the breaking headline (PUT /api/graphics with just
+  /// the `breaking` field) — used by the breaking-news engine in
+  /// cloud mode before POST /api/breaking/start (contract §3.6).
+  Future<void> setBreakingHeadline(String headline) async {
     final headers = await getAuthHeaders();
 
     final response = await http.put(
@@ -40,16 +73,11 @@ class GraphicsService {
         ...headers,
         'Content-Type': 'application/json',
       },
-      body: jsonEncode({
-        'ticker': ticker,
-        'breaking': breaking,
-        'reporter': reporter,
-        'location': location,
-      }),
+      body: jsonEncode({'breaking': headline}),
     );
 
     if (response.statusCode != 200) {
-      throw Exception('Graphics settings could not be saved.');
+      throw Exception('Breaking headline could not be saved.');
     }
   }
 }

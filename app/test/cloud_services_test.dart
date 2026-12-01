@@ -118,6 +118,35 @@ void main() {
         });
         server.route('POST', '/api/test', json: {'success': true});
         server.route('PUT', '/api/test', json: {'success': true});
+        server.route('POST', '/api/breaking/start', json: {
+          'success': true,
+          'message': 'Breaking news started.',
+          'breaking': {
+            'status': 'playing',
+            'mediaIds': ['media-1'],
+            'introMediaId': null,
+            'repeat': 1,
+            'currentRepeat': 1,
+            'startedAt': '2026-12-01T08:30:00.000Z',
+          },
+        });
+        server.route('POST', '/api/breaking/stop', json: {
+          'success': true,
+          'message': 'Breaking news stopped, playlist resumed.',
+          'breaking': {'status': 'idle'},
+        });
+        server.route('GET', '/api/breaking/status', json: {
+          'success': true,
+          'breaking': {
+            'active': true,
+            'status': 'playing',
+            'mediaIds': ['media-1'],
+            'introMediaId': null,
+            'repeat': 1,
+            'currentRepeat': 1,
+            'startedAt': '2026-12-01T08:30:00.000Z',
+          },
+        });
       });
 
       test('endpoint() builds the URL from AppConfig', () {
@@ -229,6 +258,96 @@ void main() {
         expect(request.method, 'POST');
         expect(request.path, '/api/broadcast/start');
         expect(request.headers['authorization'], 'Bearer test-token-123');
+      });
+
+      test('BroadcastService.start() with no argument sends privacy '
+          'public', () async {
+        await broadcast.start();
+        expect(
+          jsonDecode(server.requests.single.body),
+          {'privacy': 'public'},
+        );
+      });
+
+      test('BroadcastService.start(privacy: unlisted) sends the '
+          'privacy and surfaces privacyApplied / privacyMessage',
+          () async {
+        server.route('POST', '/api/broadcast/start', json: {
+          'success': true,
+          'message': 'Broadcast process started.',
+          'status': 'starting',
+          'privacyApplied': true,
+          'privacyMessage': 'Privacy set to unlisted on YouTube. '
+              'Facebook streams use the Page\'s default audience.',
+          'privacyDetails': {
+            'youtube': {'applied': true, 'reason': 'applied'},
+            'facebook': {
+              'applied': false,
+              'reason': 'not_supported_via_rtmp'
+            },
+          },
+          'destinations': [],
+        });
+        final result = await broadcast.start(privacy: 'unlisted');
+        expect(result['privacyApplied'], isTrue);
+        expect(
+          result['privacyMessage'],
+          'Privacy set to unlisted on YouTube. '
+          'Facebook streams use the Page\'s default audience.',
+        );
+        expect(
+          jsonDecode(server.requests.single.body),
+          {'privacy': 'unlisted'},
+        );
+      });
+
+      test('BroadcastService.startBreaking POSTs the exact §3.2 body',
+          () async {
+        final result = await broadcast.startBreaking(
+          mediaIds: ['media-1', 'media-2'],
+          introMediaId: 'media-intro',
+          repeat: 3,
+        );
+        expect(result['breaking']['status'], 'playing');
+        final request = server.requests.single;
+        expect(request.method, 'POST');
+        expect(request.path, '/api/breaking/start');
+        expect(jsonDecode(request.body), {
+          'mediaIds': ['media-1', 'media-2'],
+          'introMediaId': 'media-intro',
+          'repeat': 3,
+        });
+        expect(request.headers['authorization'], 'Bearer test-token-123');
+      });
+
+      test('BroadcastService.startBreaking defaults repeat to 1 and '
+          'introMediaId to null', () async {
+        await broadcast.startBreaking(mediaIds: ['media-1']);
+        expect(jsonDecode(server.requests.single.body), {
+          'mediaIds': ['media-1'],
+          'introMediaId': null,
+          'repeat': 1,
+        });
+      });
+
+      test('BroadcastService.stopBreaking POSTs with no body', () async {
+        final result = await broadcast.stopBreaking();
+        expect(result['breaking']['status'], 'idle');
+        final request = server.requests.single;
+        expect(request.method, 'POST');
+        expect(request.path, '/api/breaking/stop');
+        expect(request.body, '{}');
+      });
+
+      test('BroadcastService.getBreakingStatus parses the §3.4 shape',
+          () async {
+        final result = await broadcast.getBreakingStatus();
+        final breaking = result['breaking'] as Map<String, dynamic>;
+        expect(breaking['active'], isTrue);
+        expect(breaking['status'], 'playing');
+        expect(breaking['mediaIds'], ['media-1']);
+        expect(breaking['repeat'], 1);
+        expect(breaking['currentRepeat'], 1);
       });
 
       test('BroadcastService.stop posts to /api/broadcast/stop', () async {

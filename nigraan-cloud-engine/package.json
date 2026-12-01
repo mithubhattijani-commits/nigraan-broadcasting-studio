@@ -11,7 +11,8 @@
   "main": "server.js",
   "name": "nigraan-cloud-engine",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node test/reporter.test.js && node test/breaking.test.js && node test/privacy.test.js"
   },
   "version": "1.0.0"
 }

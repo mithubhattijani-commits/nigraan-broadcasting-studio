@@ -4,6 +4,9 @@ import 'package:video_player/video_player.dart';
 import '../engines/breaking_news_engine.dart';
 import '../engines/playlist_engine.dart';
 import '../models/news_video.dart';
+import '../services/broadcast_service.dart';
+import '../services/cloud_error.dart';
+import '../services/graphics_service.dart';
 
 class BreakingNewsScreen extends StatefulWidget {
   final PlaylistEngine playlistEngine;
@@ -12,11 +15,22 @@ class BreakingNewsScreen extends StatefulWidget {
 
   final String? introVideoPath;
 
+  /// Cloud services (v1.0.1). Null = local-only engine.
+  /// [introCloudMediaId] maps a local intro path to its cloud
+  /// media id (null = the intro was never uploaded, so no intro
+  /// on the stream).
+  final BroadcastService? broadcastService;
+  final GraphicsService? graphicsService;
+  final String? Function(String localPath)? introCloudMediaId;
+
   const BreakingNewsScreen({
     super.key,
     required this.playlistEngine,
     required this.selectBreakingVideo,
     this.introVideoPath,
+    this.broadcastService,
+    this.graphicsService,
+    this.introCloudMediaId,
   });
 
   @override
@@ -36,6 +50,9 @@ class _BreakingNewsScreenState
 
     _engine = BreakingNewsEngine(
       playlistEngine: widget.playlistEngine,
+      broadcastService: widget.broadcastService,
+      graphicsService: widget.graphicsService,
+      introCloudMediaId: widget.introCloudMediaId,
     );
 
     _engine.addListener(_refresh);
@@ -50,11 +67,18 @@ class _BreakingNewsScreenState
 
     if (!mounted || video == null) return;
 
-    await _engine.startBreakingNews(
-      video: video,
-      introVideoPath: widget.introVideoPath,
-      repeat: _repeat,
-    );
+    try {
+      await _engine.startBreakingNews(
+        video: video,
+        introVideoPath: widget.introVideoPath,
+        repeat: _repeat,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(friendlyCloudError(e))),
+      );
+    }
   }
 
   @override
