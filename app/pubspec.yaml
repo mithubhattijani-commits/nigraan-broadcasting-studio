@@ -15,6 +15,10 @@ dependencies:
   path: ^1.9.0
   http: ^1.2.2
   shared_preferences: ^2.3.2
+  # Unity Ads (production revenue ads — same plugin + pattern as Doner,
+  # which uses ^0.5.0; ^0.6.0 is the latest on pub.dev, same public API:
+  # UnityAds.init/load/showVideoAd + UnityBannerAd, Unity Ads SDK 4.21.0).
+  unity_ads_plugin: ^0.6.0
   # In-app updater (Jaani Studio pattern): installed versionCode
   # comparison for the manifest check. ^9.0.1 (not Jaani's ^10.2.2):
   # package_info_plus 10.x needs win32 ^6, which conflicts with this

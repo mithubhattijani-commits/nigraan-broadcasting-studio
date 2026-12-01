@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Unity Ads needs network access to load and display ads (also
+         covers the cloud API calls). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Lets the in-app updater fire the system install prompt for a
          downloaded APK. Android still requires the user's install tap;
          silent install is never attempted. -->

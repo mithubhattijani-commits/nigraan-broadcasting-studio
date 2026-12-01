@@ -19,12 +19,16 @@ import 'services/cloud_settings.dart';
 import 'services/graphics_service.dart';
 import 'services/media_library_service.dart';
 import 'services/system_health_service.dart';
+import 'services/unity_ads_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   // Re-attach to an update download a previous session left behind.
   // Best-effort and fail-soft by design — startup never waits for it.
   unawaited(AppUpdateService.restorePendingDownload());
+  // Unity Ads (production, real ads only): backgrounded and fail-soft —
+  // init never throws and never blocks startup.
+  unawaited(UnityAdsService.init());
   runApp(const NigraanBroadcastingApp());
 }
 
@@ -111,6 +115,14 @@ class _MainNavigationState extends State<MainNavigation> {
       if (mounted) {
         unawaited(AppUpdateService.checkOnLaunch(context));
       }
+    });
+    // App-open Unity interstitial (production ads): once per launch,
+    // after a short delay so the first frame settles first. Best-effort
+    // and silent — a missing/failed ad never blocks anything.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future.delayed(const Duration(seconds: 3), () {
+        if (mounted) UnityAdsService.showAppOpenInterstitial();
+      });
     });
   }
 
@@ -1188,6 +1200,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
           ),
+          const SizedBox(height: 15),
+          // Unity banner (production ads): zero height until the SDK
+          // initializes and a banner loads — never an empty band.
+          const UnityBannerAdWidget(),
           const SizedBox(height: 15),
         ],
       ),
