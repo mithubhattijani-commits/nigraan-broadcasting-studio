@@ -14,15 +14,23 @@ import 'package:nigraan_broadcasting_studio/main.dart';
 void main() {
   testWidgets('Phase 1: app shell builds with dashboard', (tester) async {
     await tester.pumpWidget(const NigraanBroadcastingApp());
+    // Splash (v1.0.2): the poster shows ~1.8 s, then fades (0.4 s)
+    // into the dashboard. The splash timer fires during a
+    // pump(Duration), but the navigation it triggers only renders
+    // on the NEXT frame — so pump once past the splash before the
+    // calibrated 12 s window below.
+    await tester.pump(const Duration(seconds: 3));
     // The launch update check probes the network with a 5 s timeout
     // (AppUpdateService._hasInternetConnection). Advance fake time
     // past it so no timeout timer is still pending at the end.
-    // 12 s total: the app-open Unity interstitial fires at 3 s and,
-    // with the SDK uninitialized in tests, schedules one 8 s retry
-    // (fires at ~11 s) — advancing past it leaves no timer pending.
-    // The dashboard's 10 s status poll fires in between but returns
-    // immediately here (AppConfig is unconfigured without a dart-define),
-    // so it starts no network work.
+    // 12 s window (after the 3 s splash pump above, so 15 s total):
+    // the app-open Unity interstitial fires 3 s after the dashboard
+    // builds (~6 s) and, with the SDK uninitialized in tests,
+    // schedules one 8 s retry (fires at ~14 s) — advancing past it
+    // leaves no timer pending. The dashboard's 10 s status poll
+    // fires in between but returns immediately here (AppConfig is
+    // unconfigured without a dart-define), so it starts no network
+    // work.
     await tester.pump(const Duration(seconds: 12));
     expect(find.text('NIGRAAN TV'), findsWidgets);
     expect(find.text('GO LIVE'), findsOneWidget);

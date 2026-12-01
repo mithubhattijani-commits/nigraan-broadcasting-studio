@@ -54,6 +54,11 @@ flutter:
 
   assets:
     - assets/app_icon.png
+    # Cold-start splash poster (v1.0.2): the user's portrait poster,
+    # shown full-screen by the Flutter-side SplashScreen before the
+    # app starts — the native splash alone cannot show it full-screen
+    # on Android 12+ (platform limit).
+    - assets/splash.jpg
 
 # Launcher icon (v1.0.2): the user's Nigraan TV LIVE logo as the
 # Android launcher icon. Adaptive background is the app's dark

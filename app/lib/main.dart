@@ -23,6 +23,7 @@ import 'services/reporter_service.dart';
 import 'services/system_health_service.dart';
 import 'services/unity_ads_service.dart';
 import 'widgets/live_preview_box.dart';
+import 'widgets/splash_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -53,7 +54,13 @@ class NigraanBroadcastingApp extends StatelessWidget {
         ),
         fontFamily: 'Roboto',
       ),
-      home: const MainNavigation(),
+      // Cold-start splash (v1.0.2): the user's poster full-screen
+      // before the app starts. The native splash alone shows it
+      // small + briefly on Android 12+ (platform limit); this
+      // widget holds it ~1.8 s, then fades into the app. It is
+      // created once per process launch and replaced, never shown
+      // again in the session.
+      home: const SplashScreen(next: MainNavigation()),
     );
   }
 }
