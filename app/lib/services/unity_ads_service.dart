@@ -37,6 +37,20 @@ class UnityAdsService {
   static bool _appOpenShown = false;
   static bool _appOpenRetried = false;
 
+  /// The pending 8 s retry timer (if any). Stored so it can be
+  /// cancelled when the app shell is disposed — a Timer outliving
+  /// the widget tree fails the test framework's invariant check.
+  static Timer? _appOpenRetryTimer;
+
+  /// Cancels a pending app-open retry timer, if any. Called when
+  /// the app shell is disposed (tests / hot restart). In production
+  /// the shell is never disposed, so the retry still fires normally
+  /// and the app-open interstitial behaviour is unchanged.
+  static void cancelAppOpenRetry() {
+    _appOpenRetryTimer?.cancel();
+    _appOpenRetryTimer = null;
+  }
+
   /// Whether the SDK initialized successfully.
   static bool get isInitialized => _initialized;
 
@@ -129,7 +143,8 @@ class UnityAdsService {
       // losing this launch's ad.
       if (!_appOpenRetried) {
         _appOpenRetried = true;
-        Future.delayed(const Duration(seconds: 8), () {
+        _appOpenRetryTimer = Timer(const Duration(seconds: 8), () {
+          _appOpenRetryTimer = null;
           _appOpenShown = false;
           showAppOpenInterstitial();
         });

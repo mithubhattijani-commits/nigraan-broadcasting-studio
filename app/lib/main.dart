@@ -255,6 +255,10 @@ class _MainNavigationState extends State<MainNavigation> {
 
   @override
   void dispose() {
+    // Cancel any pending Unity app-open retry timer so no timer
+    // outlives the widget tree (test invariant). In production the
+    // shell is never disposed, so this changes nothing at runtime.
+    UnityAdsService.cancelAppOpenRetry();
     _cloudSyncDebounce?.cancel();
     _playlistEngine.removeListener(_onLocalPlaylistChanged);
     _playlistEngine.dispose();

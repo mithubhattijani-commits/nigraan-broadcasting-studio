@@ -17,7 +17,13 @@ void main() {
     // The launch update check probes the network with a 5 s timeout
     // (AppUpdateService._hasInternetConnection). Advance fake time
     // past it so no timeout timer is still pending at the end.
-    await tester.pump(const Duration(seconds: 6));
+    // 12 s total: the app-open Unity interstitial fires at 3 s and,
+    // with the SDK uninitialized in tests, schedules one 8 s retry
+    // (fires at ~11 s) — advancing past it leaves no timer pending.
+    // The dashboard's 10 s status poll fires in between but returns
+    // immediately here (AppConfig is unconfigured without a dart-define),
+    // so it starts no network work.
+    await tester.pump(const Duration(seconds: 12));
     expect(find.text('NIGRAAN TV'), findsWidgets);
     expect(find.text('GO LIVE'), findsOneWidget);
     expect(find.text('STOP LIVE'), findsOneWidget);
