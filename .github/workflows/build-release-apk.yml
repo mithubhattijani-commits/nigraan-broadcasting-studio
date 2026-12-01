@@ -106,7 +106,17 @@ jobs:
           APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | head -1)
           "$AAPT2" dump badging "$APK" > badging.txt
           cat badging.txt
-          grep -F "package: name='com.nigraantv.broadcasting.nigraan_broadcasting_studio' versionCode='1' versionName='1.0.0'" badging.txt
+          # Expected version comes from app/pubspec.yaml at runtime —
+          # never hardcode it here (a version bump used to break this
+          # step when the check still expected the old version).
+          PUBSPEC_VERSION=$(grep '^version:' app/pubspec.yaml | awk '{print $2}')
+          EXPECTED_NAME=${PUBSPEC_VERSION%%+*}
+          EXPECTED_CODE=${PUBSPEC_VERSION##*+}
+          if [ "$EXPECTED_CODE" = "$PUBSPEC_VERSION" ]; then
+            EXPECTED_CODE=1
+          fi
+          echo "Expecting versionName='$EXPECTED_NAME' versionCode='$EXPECTED_CODE' (from app/pubspec.yaml)"
+          grep -F "package: name='com.nigraantv.broadcasting.nigraan_broadcasting_studio' versionCode='${EXPECTED_CODE}' versionName='${EXPECTED_NAME}'" badging.txt
           # A release APK must NOT be debuggable.
           if grep -q "application-debuggable" badging.txt; then
             echo "ERROR: release APK is debuggable" >&2
