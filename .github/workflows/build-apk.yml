@@ -65,7 +65,17 @@ jobs:
           AAPT2=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | head -1)
           "$AAPT2" dump badging "$APK" > badging.txt
           cat badging.txt
-          grep -F "package: name='com.nigraantv.broadcasting.nigraan_broadcasting_studio' versionCode='1' versionName='1.0.0'" badging.txt
+          # Expected version comes from app/pubspec.yaml at runtime —
+          # never hardcode it here (a version bump used to break this
+          # step when the check still expected the old version).
+          PUBSPEC_VERSION=$(grep '^version:' app/pubspec.yaml | awk '{print $2}')
+          EXPECTED_NAME=${PUBSPEC_VERSION%%+*}
+          EXPECTED_CODE=${PUBSPEC_VERSION##*+}
+          if [ "$EXPECTED_CODE" = "$PUBSPEC_VERSION" ]; then
+            EXPECTED_CODE=1
+          fi
+          echo "Expecting versionName='$EXPECTED_NAME' versionCode='$EXPECTED_CODE' (from app/pubspec.yaml)"
+          grep -F "package: name='com.nigraantv.broadcasting.nigraan_broadcasting_studio' versionCode='${EXPECTED_CODE}' versionName='${EXPECTED_NAME}'" badging.txt
           # A debug APK MUST be debuggable.
           grep -q "application-debuggable" badging.txt
           echo "VERIFY OK: package/version/debuggable match (debug APK)"
